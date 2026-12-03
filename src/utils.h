@@ -44,7 +44,18 @@ inline std::string EscapeJson(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
     char buf[8];
-    for (unsigned char c : s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        // U+2028/U+2029 are legal JSON but terminate a line when the JSON text is
+        // embedded directly into a JS source string (EvaluateScript path).
+        if (c == 0xE2 && i + 2 < s.size() &&
+            static_cast<unsigned char>(s[i + 1]) == 0x80 &&
+            (static_cast<unsigned char>(s[i + 2]) == 0xA8 ||
+             static_cast<unsigned char>(s[i + 2]) == 0xA9)) {
+            out += (static_cast<unsigned char>(s[i + 2]) == 0xA8) ? "\\u2028" : "\\u2029";
+            i += 2;
+            continue;
+        }
         switch (c) {
             case '"':  out += "\\\""; break;
             case '\\': out += "\\\\"; break;
@@ -70,7 +81,8 @@ inline bool IsMediaExtension(const std::wstring& ext) {
         L".mp4", L".mkv", L".webm", L".avi", L".mov", L".wmv", L".flv",
         L".ts", L".m2ts", L".mts", L".vob", L".m4v", L".3gp", L".mpg", L".mpeg",
         L".mp3", L".wav", L".flac", L".ogg", L".m4a", L".aac", L".opus", L".wma",
-        L".alac", L".ac3", L".eac3", L".dts", L".dtshd", L".truehd", L".thd", L".mka"
+        L".alac", L".ac3", L".eac3", L".dts", L".dtshd", L".truehd", L".thd", L".mka",
+        L".iso"
     };
     for (const auto& e : exts) {
         if (_wcsicmp(ext.c_str(), e.c_str()) == 0) return true;
@@ -124,7 +136,6 @@ inline PlaylistResult BuildPlaylistData(const std::vector<std::wstring>& inputPa
         std::error_code ec;
         std::filesystem::path p(pStr);
         if (std::filesystem::is_directory(p, ec)) {
-            std::vector<std::wstring> dirFiles;
             for (auto it = std::filesystem::recursive_directory_iterator(p, std::filesystem::directory_options::skip_permission_denied, ec);
                  it != std::filesystem::recursive_directory_iterator(); ++it) {
                 if (it->is_regular_file(ec)) {
@@ -138,7 +149,6 @@ inline PlaylistResult BuildPlaylistData(const std::vector<std::wstring>& inputPa
                     }
                 }
             }
-            NaturalSort(dirFiles);
         } else if (std::filesystem::is_regular_file(p, ec)) {
             std::wstring ext = p.extension().wstring();
             if (IsSubExtension(ext)) {

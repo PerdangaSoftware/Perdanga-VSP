@@ -4,6 +4,7 @@
 #include <fstream>
 #include <sstream>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <algorithm>
 
@@ -31,6 +32,10 @@ namespace {
         std::string out;
         Base64EncodeAppend(data, len, out);
         return out;
+    }
+
+    bool IsIsoPath(const std::string& path) {
+        return path.size() >= 4 && _stricmp(path.c_str() + path.size() - 4, ".iso") == 0;
     }
 }
 
@@ -100,10 +105,12 @@ void MpvPlayer::ApplyHighFidelityRenderProfiles() {
     }
 
     mpv_set_option_string(m_mpv, "cache", "yes");
-    mpv_set_option_string(m_mpv, "demuxer-max-bytes", "33554432");
-    mpv_set_option_string(m_mpv, "demuxer-max-back-bytes", "8388608");
-    mpv_set_option_string(m_mpv, "demuxer-readahead-secs", "20");
-    mpv_set_option_string(m_mpv, "demuxer-lavf-buffersize", "524288");
+    // Large-file tuning: 32 MiB forward was only ~2 s at 4K remux bitrates.
+    // These are upper bounds, not preallocations (mpv grows the queues on demand).
+    mpv_set_option_string(m_mpv, "demuxer-max-bytes", "536870912");   // 512 MiB
+    mpv_set_option_string(m_mpv, "demuxer-max-back-bytes", "134217728"); // 128 MiB
+    mpv_set_option_string(m_mpv, "demuxer-readahead-secs", "60");
+    mpv_set_option_string(m_mpv, "demuxer-lavf-buffersize", "2097152"); // 2 MiB
     mpv_set_option_string(m_mpv, "audio-buffer", "0.2");
     mpv_set_option_string(m_mpv, "audio-pitch-correction", "yes");
     mpv_set_option_string(m_mpv, "volume-max", "150");
@@ -135,20 +142,22 @@ bool MpvPlayer::Initialize(HWND videoHwnd) {
         return false;
     }
 
-    ObserveProperty("time-pos");
-    ObserveProperty("duration");
-    ObserveProperty("pause");
-    ObserveProperty("track-list");
-    ObserveProperty("chapter-list");
-    ObserveProperty("volume");
-    ObserveProperty("speed");
-    ObserveProperty("eof-reached");
-    ObserveProperty("sub-delay");
-    ObserveProperty("container-fps");
-    ObserveProperty("fps");
-    ObserveProperty("estimated-vf-fps");
-    ObserveProperty("dwidth");
-    ObserveProperty("dheight");
+    // Use typed formats so the property handlers actually see DOUBLE/FLAG/INT64
+    // values. track-list/chapter-list stay NODE because they are serialized to JSON.
+    ObserveProperty("time-pos", MPV_FORMAT_DOUBLE);
+    ObserveProperty("duration", MPV_FORMAT_DOUBLE);
+    ObserveProperty("pause", MPV_FORMAT_FLAG);
+    ObserveProperty("track-list", MPV_FORMAT_NODE);
+    ObserveProperty("chapter-list", MPV_FORMAT_NODE);
+    ObserveProperty("volume", MPV_FORMAT_DOUBLE);
+    ObserveProperty("speed", MPV_FORMAT_DOUBLE);
+    ObserveProperty("eof-reached", MPV_FORMAT_FLAG);
+    ObserveProperty("sub-delay", MPV_FORMAT_DOUBLE);
+    ObserveProperty("container-fps", MPV_FORMAT_DOUBLE);
+    ObserveProperty("fps", MPV_FORMAT_DOUBLE);
+    ObserveProperty("estimated-vf-fps", MPV_FORMAT_DOUBLE);
+    ObserveProperty("dwidth", MPV_FORMAT_INT64);
+    ObserveProperty("dheight", MPV_FORMAT_INT64);
 
     m_thumbMpv = mpv_create();
     if (m_thumbMpv) {
@@ -170,10 +179,10 @@ bool MpvPlayer::Initialize(HWND videoHwnd) {
         mpv_set_option_string(m_thumbMpv, "deband", "no");
         mpv_set_option_string(m_thumbMpv, "interpolation", "no");
         mpv_set_option_string(m_thumbMpv, "video-sync", "audio");
-        mpv_set_option_string(m_thumbMpv, "demuxer-max-bytes", "67108864");
-        mpv_set_option_string(m_thumbMpv, "demuxer-max-back-bytes", "8388608");
-        mpv_set_option_string(m_thumbMpv, "demuxer-readahead-secs", "0");
-        mpv_set_option_string(m_thumbMpv, "demuxer-lavf-buffersize", "1048576");
+        mpv_set_option_string(m_thumbMpv, "demuxer-max-bytes", "268435456"); // 256 MiB
+        mpv_set_option_string(m_thumbMpv, "demuxer-max-back-bytes", "16777216");
+        mpv_set_option_string(m_thumbMpv, "demuxer-readahead-secs", "5");
+        mpv_set_option_string(m_thumbMpv, "demuxer-lavf-buffersize", "2097152");
         mpv_set_option_string(m_thumbMpv, "demuxer-mkv-probe-start-time", "no");
         mpv_set_option_string(m_thumbMpv, "vd-lavc-threads", "6");
         mpv_set_option_string(m_thumbMpv, "vd-lavc-fast", "yes");
@@ -202,7 +211,9 @@ bool MpvPlayer::Initialize(HWND videoHwnd) {
     }
     std::filesystem::path tempDir = tempBase / (L"PerdangaVSP_Thumbs_" + std::to_wstring(GetCurrentProcessId()));
     std::filesystem::create_directories(tempDir, ec);
-    m_tempThumbPath = (tempDir / "thumb_worker.jpg").string();
+    m_tempThumbDirW = tempDir.wstring();
+    m_tempThumbPathW = (tempDir / "thumb_worker.jpg").wstring();
+    m_tempThumbPath = Utils::Utf16ToUtf8(m_tempThumbPathW);
 
     m_running.store(true, std::memory_order_release);
     m_eventThread = std::thread(&MpvPlayer::EventLoop, this);
@@ -237,7 +248,7 @@ void MpvPlayer::Destroy() {
     }
 
     std::error_code ec;
-    std::filesystem::remove(m_tempThumbPath, ec);
+    std::filesystem::remove_all(m_tempThumbDirW, ec);
 }
 
 void MpvPlayer::SetEventCallback(EventCallback cb) {
@@ -247,18 +258,50 @@ void MpvPlayer::SetEventCallback(EventCallback cb) {
 
 void MpvPlayer::LoadFile(const std::string& filePath) {
     if (!m_mpv) return;
+
+    const bool isIso = IsIsoPath(filePath);
+    {
+        std::lock_guard<std::mutex> lock(m_isoMutex);
+        m_isoPath = isIso ? filePath : std::string();
+        m_isoAttempt = isIso ? 0 : -1;
+        m_isoFileLoaded = false;
+    }
+    if (isIso) {
+        // libbluray/libdvdread accept an ISO image path as the disc device, so a
+        // plain loadfile may fail; RetryIsoLoadAfterError() falls back to bd://
+        // and then dvd://.
+        mpv_set_property_string(m_mpv, "bluray-device", filePath.c_str());
+        mpv_set_property_string(m_mpv, "dvd-device", filePath.c_str());
+    }
+
     const char* cmd[] = { "loadfile", filePath.c_str(), "replace", NULL };
     mpv_command_async(m_mpv, 0, cmd);
 
     if (m_thumbMpv) {
         std::lock_guard<std::mutex> lock(m_thumbMutex);
-        m_currentThumbFilePath = filePath;
         m_pendingThumbTime = -1.0;
         m_hasPendingThumbRequest.store(false, std::memory_order_relaxed);
+        // Invalidate any frame the worker is still producing for the old file.
+        m_thumbGeneration.fetch_add(1, std::memory_order_relaxed);
         const char* tcmd[] = { "loadfile", filePath.c_str(), "replace", NULL };
         mpv_command_async(m_thumbMpv, 0, tcmd);
         mpv_set_property_string(m_thumbMpv, "pause", "yes");
     }
+}
+
+bool MpvPlayer::RetryIsoLoadAfterError() {
+    std::lock_guard<std::mutex> lock(m_isoMutex);
+    if (m_isoPath.empty() || m_isoFileLoaded || m_isoAttempt < 0) return false;
+    if (m_isoAttempt >= 2) {
+        m_isoAttempt = -1;
+        return false;
+    }
+
+    ++m_isoAttempt;
+    const char* target = (m_isoAttempt == 1) ? "bd://" : "dvd://";
+    const char* cmd[] = { "loadfile", target, "replace", NULL };
+    mpv_command_async(m_mpv, 0, cmd);
+    return true;
 }
 
 void MpvPlayer::RequestThumbnail(double time, bool exact, uint64_t reqId) {
@@ -295,6 +338,7 @@ void MpvPlayer::ThumbnailLoop() {
         double targetTime = -1.0;
         bool isExact = false;
         uint64_t targetReqId = 0;
+        uint64_t generation = 0;
         {
             std::unique_lock<std::mutex> lock(m_thumbMutex);
             m_thumbCv.wait(lock, [this]() {
@@ -304,6 +348,7 @@ void MpvPlayer::ThumbnailLoop() {
             targetTime = m_pendingThumbTime;
             isExact = m_pendingThumbExact;
             targetReqId = m_pendingThumbReqId;
+            generation = m_thumbGeneration.load(std::memory_order_relaxed);
             m_hasPendingThumbRequest.store(false, std::memory_order_relaxed);
         }
 
@@ -318,24 +363,27 @@ void MpvPlayer::ThumbnailLoop() {
         const char* seekCmd[] = { "seek", timeStr.c_str(), seekMode, NULL };
         mpv_command(m_thumbMpv, seekCmd);
 
+        // The deadline starts after the command returns: for exact seeks
+        // mpv_command can itself block until the seek is processed.
+        const ULONGLONG seekStart = GetTickCount64();
+        const ULONGLONG deadline = seekStart + (isExact ? 3000 : 1500);
         bool seekOk = false;
-        int maxWait = isExact ? 120 : 70;
-        int waitCount = 0;
-        while (waitCount < maxWait) {
+        while (GetTickCount64() < deadline) {
             if (m_hasPendingThumbRequest.load(std::memory_order_relaxed)) break;
             if (targetReqId > 0 && targetReqId < m_latestReqId.load(std::memory_order_relaxed)) break;
-            mpv_event* ev = mpv_wait_event(m_thumbMpv, 0.005);
+            if (m_thumbGeneration.load(std::memory_order_relaxed) != generation) break;
+            mpv_event* ev = mpv_wait_event(m_thumbMpv, 0.01);
             if (!m_running.load(std::memory_order_acquire)) break;
             if (ev && ev->event_id == MPV_EVENT_PLAYBACK_RESTART) {
                 seekOk = true;
                 break;
             }
-            waitCount++;
         }
 
         if (!seekOk) continue;
         if (m_hasPendingThumbRequest.load(std::memory_order_relaxed)) continue;
         if (targetReqId > 0 && targetReqId < m_latestReqId.load(std::memory_order_relaxed)) continue;
+        if (m_thumbGeneration.load(std::memory_order_relaxed) != generation) continue;
 
         double actualTime = targetTime;
         mpv_get_property(m_thumbMpv, "time-pos", MPV_FORMAT_DOUBLE, &actualTime);
@@ -344,14 +392,15 @@ void MpvPlayer::ThumbnailLoop() {
         if (mpv_command(m_thumbMpv, ssCmd) >= 0) {
             if (m_hasPendingThumbRequest.load(std::memory_order_relaxed)) continue;
             if (targetReqId > 0 && targetReqId < m_latestReqId.load(std::memory_order_relaxed)) continue;
-            HANDLE hFile = CreateFileA(m_tempThumbPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+            HANDLE hFile = CreateFileW(m_tempThumbPathW.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
             if (hFile != INVALID_HANDLE_VALUE) {
                 DWORD fileSize = GetFileSize(hFile, NULL);
                 if (fileSize > 0 && fileSize < 500000) {
                     m_thumbBuffer.resize(fileSize);
                     DWORD bytesRead = 0;
                     if (ReadFile(hFile, m_thumbBuffer.data(), fileSize, &bytesRead, NULL) && bytesRead == fileSize) {
-                        if (m_hasPendingThumbRequest.load(std::memory_order_relaxed) || (targetReqId > 0 && targetReqId < m_latestReqId.load(std::memory_order_relaxed))) {
+                        if (m_hasPendingThumbRequest.load(std::memory_order_relaxed) || (targetReqId > 0 && targetReqId < m_latestReqId.load(std::memory_order_relaxed)) ||
+                            m_thumbGeneration.load(std::memory_order_relaxed) != generation) {
                             CloseHandle(hFile);
                             continue;
                         }
@@ -427,9 +476,9 @@ void MpvPlayer::SetPropertyDouble(const std::string& name, double value) {
     mpv_set_property(m_mpv, name.c_str(), MPV_FORMAT_DOUBLE, &value);
 }
 
-void MpvPlayer::ObserveProperty(const std::string& name) {
+void MpvPlayer::ObserveProperty(const std::string& name, mpv_format format) {
     if (!m_mpv) return;
-    mpv_observe_property(m_mpv, 0, name.c_str(), MPV_FORMAT_NODE);
+    mpv_observe_property(m_mpv, 0, name.c_str(), format);
 }
 
 std::string MpvPlayer::NodeToJson(const mpv_node* node) {
@@ -502,7 +551,10 @@ void MpvPlayer::EventLoop() {
                 }
 
                 std::string valStr;
-                if (prop->format == MPV_FORMAT_NODE) {
+                if (!prop->data) {
+                    // Property temporarily unavailable (e.g. duration before load).
+                    valStr = "null";
+                } else if (prop->format == MPV_FORMAT_NODE) {
                     valStr = NodeToJson(static_cast<mpv_node*>(prop->data));
                 } else if (prop->format == MPV_FORMAT_DOUBLE) {
                     valStr = std::to_string(*static_cast<double*>(prop->data));
@@ -515,7 +567,7 @@ void MpvPlayer::EventLoop() {
                 } else if (prop->format == MPV_FORMAT_INT64) {
                     valStr = std::to_string(*static_cast<int64_t*>(prop->data));
                 } else if (prop->format == MPV_FORMAT_STRING) {
-                    valStr = "\"" + Utils::EscapeJson(*static_cast<char**>(prop->data)) + "\"";
+                    valStr = "\"" + Utils::EscapeJson(static_cast<const char*>(prop->data)) + "\"";
                 } else {
                     valStr = "null";
                 }
@@ -532,6 +584,12 @@ void MpvPlayer::EventLoop() {
                 jsonStr += "}";
             }
         } else if (event->event_id == MPV_EVENT_FILE_LOADED) {
+            {
+                std::lock_guard<std::mutex> lock(m_isoMutex);
+                m_isoFileLoaded = true;
+                m_isoAttempt = -1;
+                m_isoPath.clear();
+            }
             m_lastReportedTime = -1.0;
             int64_t w = 0, h = 0;
             if (mpv_get_property(m_mpv, "dwidth", MPV_FORMAT_INT64, &w) >= 0) {
@@ -543,7 +601,13 @@ void MpvPlayer::EventLoop() {
             jsonStr = "{\"type\":\"file-loaded\"}";
         } else if (event->event_id == MPV_EVENT_END_FILE) {
             mpv_event_end_file* eef = static_cast<mpv_event_end_file*>(event->data);
-            jsonStr = "{\"type\":\"end-file\",\"reason\":" + std::to_string(eef ? eef->reason : 0) + "}";
+            const int endReason = eef ? eef->reason : 0;
+            // A failed ISO probe is invisible: retry as Blu-ray, then DVD, before
+            // reporting a playback error to the UI.
+            if (endReason == MPV_END_FILE_REASON_ERROR && RetryIsoLoadAfterError()) {
+                continue;
+            }
+            jsonStr = "{\"type\":\"end-file\",\"reason\":" + std::to_string(endReason) + "}";
         }
 
         if (!jsonStr.empty()) {
