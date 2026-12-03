@@ -88,6 +88,22 @@
             }
         },
 
+        flushProgress(time) {
+            const state = App.State;
+            if (!state.currentFilePath) return;
+            if (!state.progressCache) {
+                state.progressCache = JSON.parse(localStorage.getItem('perdangaProgress')) || {};
+            }
+            const t = (time !== undefined && time > 0) ? time : state.currentTime;
+            if (t > 1) {
+                state.progressCache[state.currentFilePath] = t;
+                const keys = Object.keys(state.progressCache);
+                if (keys.length > 30) delete state.progressCache[keys[0]];
+                state.lastSaveTime = Date.now();
+                localStorage.setItem('perdangaProgress', JSON.stringify(state.progressCache));
+            }
+        },
+
         clearProgress() {
             const state = App.State;
             if (!state.progressCache) {

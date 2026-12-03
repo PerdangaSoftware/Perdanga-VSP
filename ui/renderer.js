@@ -13,7 +13,10 @@
 
             winMinimize.addEventListener('click', () => window.electronAPI.windowMinimize());
             winMaximize.addEventListener('click', () => window.electronAPI.windowMaximize());
-            winClose.addEventListener('click', () => window.electronAPI.windowClose());
+            winClose.addEventListener('click', () => {
+                App.Utils.flushProgress();
+                window.electronAPI.windowClose();
+            });
 
             window.electronAPI.onWindowMaximizeState((isMaximized) => {
                 maxIcon.style.display = isMaximized ? 'none' : 'block';
@@ -39,6 +42,10 @@
             const state = App.State;
             const el = App.Elements;
 
+            if (state.currentFilePath && state.isVideoLoaded) {
+                App.Utils.flushProgress();
+            }
+
             state.currentFilePath = filePath;
             el.playerContainer.classList.add('has-media');
             el.playerContainer.classList.add('loading-media');
@@ -63,6 +70,8 @@
 
             const progressData = JSON.parse(localStorage.getItem('perdangaProgress')) || {};
             const savedTime = progressData[state.currentFilePath] || 0;
+            state.pendingResumeTime = savedTime > 0 ? savedTime : 0;
+            state.mediaDuration = 0;
 
             el.npFilename.textContent = state.currentFilePath.split('\\').pop().split('/').pop();
             el.npPlaylistInfo.textContent = state.playlist.length > 1 ? `Track ${state.playlistIndex + 1} of ${state.playlist.length}` : '';
@@ -75,6 +84,29 @@
                 App.OSD.show('RESUMED', App.Utils.formatTime(savedTime));
             }
             App.OSD.resetUIHider();
+        },
+
+        applyPendingResume() {
+            const state = App.State;
+            const savedTime = state.pendingResumeTime;
+            if (!savedTime || savedTime <= 0) return;
+            state.pendingResumeTime = 0;
+
+            const duration = state.mediaDuration;
+            // Saved position no longer belongs to this file (truncated/replaced).
+            // Treat it as watched instead of seeking past EOF and auto-skipping.
+            if (duration > 0 && savedTime >= duration - 5) {
+                state.eofHandled = false;
+                App.Utils.clearProgress();
+                return;
+            }
+            const target = duration > 0
+                ? Math.min(savedTime, Math.max(0, duration - 2))
+                : savedTime;
+            if (target <= 0) return;
+
+            state.seekLockoutUntil = Date.now() + 300;
+            window.mpvAPI.seek(target, true, true);
         },
 
         async handleMediaFiles(files) {
@@ -241,6 +273,10 @@
                     switch (data.name) {
                         case 'time-pos':
                             if (!state.isVideoLoaded) return;
+                            if (state.eofHandled && state.mediaDuration > 0 &&
+                                data.value < state.mediaDuration - 5) {
+                                state.eofHandled = false;
+                            }
                             state.currentTime = data.value;
                             if (!state.isMouseDownOnTimeline && !state.isAccumulatingSeek && Date.now() > state.seekLockoutUntil) {
                                 if (Math.abs(state.currentTime - state.lastProgressBarValue) > 0.05) {
@@ -263,6 +299,9 @@
                             el.durationEl.textContent = App.Utils.formatTime(state.mediaDuration);
                             App.Timeline.updateProgressBarFill(parseFloat(el.progressBar.value));
                             App.Timeline.renderMarkers();
+                            if (state.pendingResumeTime > 0 && state.mediaDuration > 0) {
+                                App.Main.applyPendingResume();
+                            }
                             break;
                         case 'pause':
                             state.isPaused = data.value;
@@ -386,9 +425,6 @@
                     el.playerContainer.classList.remove('loading-media');
                     el.emptyState.style.display = 'none';
 
-                    const progressData = JSON.parse(localStorage.getItem('perdangaProgress')) || {};
-                    const savedTime = progressData[state.currentFilePath] || 0;
-
                     const saved = JSON.parse(localStorage.getItem('perdangaSettings')) || {};
                     window.mpvAPI.setProperty('sub-scale', parseFloat(saved.size || '1.0'));
                     window.mpvAPI.setProperty('sub-pos', parseFloat(saved.pos || '100'));
@@ -405,10 +441,7 @@
                         state.pendingAudioPath = null;
                     }
 
-                    if (savedTime > 0) {
-                        state.seekLockoutUntil = Date.now() + 300;
-                        window.mpvAPI.seek(savedTime, true, true);
-                    }
+                    App.Main.applyPendingResume();
 
                     if (state.isVideoPlayingIntent) {
                         window.mpvAPI.setProperty('pause', false);
@@ -479,6 +512,8 @@
 
     async function init() {
         App.Main.initWindowControls();
+        window.addEventListener('beforeunload', () => App.Utils.flushProgress());
+        window.addEventListener('pagehide', () => App.Utils.flushProgress());
         App.Settings.load();
         App.Settings.init();
         App.Timeline.init();

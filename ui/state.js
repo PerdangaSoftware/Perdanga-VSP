@@ -168,6 +168,7 @@
         progressCache: null,
         mpvInitialized: false,
         eofHandled: false,
+        pendingResumeTime: 0,
 
         lastTimeStr: '',
         lastProgressBarValue: -1,
