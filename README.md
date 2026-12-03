@@ -121,7 +121,7 @@ Perdanga VSP/
 └── libmpv/                 # libmpv SDK
     ├── include/mpv/        # C header files (client.h, etc.)
     ├── lib/                # Import library (mpv.lib)
-    └── mpv.dll             # Dynamic runtime library
+    └── libmpv-2.dll        # Dynamic runtime library (older SDKs: mpv.dll)
 ```
 
 ---
@@ -145,7 +145,7 @@ Ensure the `libmpv` and `ultralight` folders are present in the project root wit
 libmpv/
 ├── include/mpv/client.h
 ├── lib/mpv.lib
-└── mpv.dll
+└── libmpv-2.dll      (older SDKs: mpv.dll)
 
 ultralight/
 ├── include/ (AppCore/, Ultralight/, JavaScriptCore/)
@@ -153,6 +153,8 @@ ultralight/
 ├── bin/ (*.dll)
 └── resources/ (cacert.pem, icudt67l.dat)
 ```
+
+The build copies the libmpv runtime into `build\` under the name required by the import library (`mpv-2.dll` for current SDKs, `mpv.dll` for older ones).
 
 #### 2. 📦 Compile the Application and Installer
 1. Open **x64 Native Tools Command Prompt for VS**.

@@ -1,5 +1,5 @@
 #define MyAppName "Perdanga VSP"
-#define MyAppVersion "1.3"
+#define MyAppVersion "1.3.1"
 #define MyAppPublisher "Perdanga Software"
 #define MyAppURL "https://github.com/PerdangaSoftware/Perdanga-VSP"
 #define MyAppWebURL "https://perdanga-vsp.vercel.app/"
@@ -20,10 +20,10 @@ UninstallDisplayIcon={app}\icons\GreenOrange.ico
 OutputDir=dist
 OutputBaseFilename=PerdangaVSP_Setup
 SetupIconFile=ui\ico\GreenOrange.ico
-VersionInfoVersion=1.3.0.0
-VersionInfoTextVersion=1.3
-VersionInfoProductVersion=1.3.0.0
-VersionInfoProductTextVersion=1.3
+VersionInfoVersion=1.3.1.0
+VersionInfoTextVersion=1.3.1
+VersionInfoProductVersion=1.3.1.0
+VersionInfoProductTextVersion=1.3.1
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} Setup
 VersionInfoCopyright=Copyright (C) 2026 {#MyAppPublisher}
@@ -76,7 +76,11 @@ Name: "associatefiles"; Description: "{cm:AssocTasks}"; GroupDescription: "{cm:A
 
 [Files]
 Source: "build\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+#if FileExists("build\mpv-2.dll")
+Source: "build\mpv-2.dll"; DestDir: "{app}"; Flags: ignoreversion
+#else
 Source: "build\mpv.dll"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 Source: "build\AppCore.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "build\Ultralight.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "build\UltralightCore.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -86,6 +90,9 @@ Source: "build\icons\*.ico"; DestDir: "{app}\icons"; Flags: ignoreversion
 
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\ui"
+; The runtime DLL name depends on the libmpv SDK used for the build.
+Type: files; Name: "{app}\mpv.dll"
+Type: files; Name: "{app}\mpv-2.dll"
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\icons\GreenOrange.ico"

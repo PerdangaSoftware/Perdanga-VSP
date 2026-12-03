@@ -19,6 +19,7 @@ backup/
 scratch/
 rules.md
 CHANGELOG.md
+.skills.json
 
 # MSVC and C++ compiler/linker intermediate files
 *.obj

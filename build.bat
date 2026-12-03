@@ -29,9 +29,34 @@ if %errorlevel% neq 0 (
 )
 
 robocopy "ultralight\resources" "build\resources" /E /NFL /NDL /NJH /NJS >nul
+if %errorlevel% geq 8 (
+    echo [ERROR] Failed to copy Ultralight resources.
+    exit /b 1
+)
 powershell -ExecutionPolicy Bypass -File "scripts\pack_ui.ps1"
+if %errorlevel% neq 0 (
+    echo [ERROR] UI packaging failed.
+    exit /b 1
+)
 copy /Y "ultralight\bin\*.dll" "build\" >nul
-copy /Y "libmpv\mpv.dll" "build\" >nul
+if %errorlevel% neq 0 (
+    echo [ERROR] Failed to copy Ultralight DLLs.
+    exit /b 1
+)
+if exist "libmpv\libmpv-2.dll" (
+    copy /Y "libmpv\libmpv-2.dll" "build\mpv-2.dll" >nul
+) else if exist "libmpv\mpv-2.dll" (
+    copy /Y "libmpv\mpv-2.dll" "build\mpv-2.dll" >nul
+) else if exist "libmpv\mpv.dll" (
+    copy /Y "libmpv\mpv.dll" "build\mpv.dll" >nul
+) else (
+    echo [ERROR] libmpv runtime DLL not found in libmpv\.
+    exit /b 1
+)
+if %errorlevel% neq 0 (
+    echo [ERROR] Failed to copy the libmpv runtime DLL.
+    exit /b 1
+)
 
 if exist "build\ui" rmdir /s /q "build\ui" >nul 2>&1
 if exist "build\assets" rmdir /s /q "build\assets" >nul 2>&1
