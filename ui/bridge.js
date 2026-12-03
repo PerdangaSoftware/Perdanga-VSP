@@ -83,7 +83,7 @@
         });
     }
 
-    function callRpc(type, payload = {}) {
+    function callRpc(type, payload = {}, timeoutMs = RPC_TIMEOUT_MS) {
         return new Promise((resolve) => {
             if (!host && (!window.app || typeof window.app.postMessage !== 'function')) {
                 resolve(null);
@@ -95,7 +95,7 @@
                     rpcResolvers.delete(id);
                     resolve(null);
                 }
-            }, RPC_TIMEOUT_MS);
+            }, timeoutMs);
             rpcResolvers.set(id, (result) => {
                 clearTimeout(timer);
                 resolve(result);
@@ -120,7 +120,7 @@
         onWindowMaximizeState: (cb) => eventListeners['window-maximize-state'].push(cb),
         onFullscreenState: (cb) => eventListeners['fullscreen-state'].push(cb),
         onLoadPlaylist: (cb) => eventListeners['load-playlist'].push(cb),
-        processFiles: (paths) => callRpc('process-files', { paths }),
+        processFiles: (paths) => callRpc('process-files', { paths }, 120000),
         processSubFile: (path) => Promise.resolve(path),
         getScreenshotPath: (filename) => callRpc('get-screenshot-path', { filename }),
         getPathForFile: (file) => file.path || file.name,

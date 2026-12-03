@@ -15,6 +15,9 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <deque>
+#include <condition_variable>
+#include <algorithm>
 
 #include <AppCore/App.h>
 #include <AppCore/Window.h>
@@ -186,20 +189,52 @@ static std::vector<std::string> ExtractJsonStringArray(const std::string& json, 
     size_t pos = json.find(search);
     if (pos == std::string::npos) return result;
 
-    pos = json.find('[', pos);
+    pos = json.find('[', pos + search.size());
     if (pos == std::string::npos) return result;
 
-    size_t end = json.find(']', pos);
-    if (end == std::string::npos) return result;
+    // Find the matching ']' while ignoring brackets inside quoted strings.
+    // A naive json.find(']') breaks on paths like "Movie [2024] [2160p].mkv".
+    size_t arrEnd = std::string::npos;
+    int depth = 1;
+    bool inStr = false;
+    bool esc = false;
+    for (size_t i = pos + 1; i < json.size(); ++i) {
+        char c = json[i];
+        if (inStr) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') inStr = false;
+        } else {
+            if (c == '"') inStr = true;
+            else if (c == '[') depth++;
+            else if (c == ']') {
+                if (--depth == 0) {
+                    arrEnd = i;
+                    break;
+                }
+            }
+        }
+    }
+    if (arrEnd == std::string::npos) return result;
 
-    std::string arrContent = json.substr(pos + 1, end - pos - 1);
-    size_t i = 0;
-    while (i < arrContent.size()) {
-        size_t start = arrContent.find('"', i);
-        if (start == std::string::npos) break;
+    size_t i = pos + 1;
+    while (i < arrEnd) {
+        while (i < arrEnd && (json[i] == ',' || json[i] == ' ' || json[i] == '\t' ||
+                              json[i] == '\r' || json[i] == '\n')) {
+            i++;
+        }
+        if (i >= arrEnd) break;
+        if (json[i] != '"') {
+            // Skip non-string token defensively (arrays of paths should only contain strings).
+            while (i < arrEnd && json[i] != ',') i++;
+            continue;
+        }
         size_t stop = 0;
-        std::string val = DecodeJsonString(arrContent, start + 1, stop);
-        if (stop >= arrContent.size()) break;
+        std::string val = DecodeJsonString(json, i + 1, stop);
+        if (stop >= arrEnd) {
+            result.push_back(val);
+            break;
+        }
         result.push_back(val);
         i = stop + 1;
     }
@@ -228,6 +263,105 @@ static std::string BuildLoadPlaylistJson(const Utils::PlaylistResult& res) {
     return json;
 }
 
+// Playlist construction can walk large or network directories. Run it off the UI
+// thread and deliver the result through the normal native->web message channel.
+// A small bounded pool keeps one slow scan from blocking a later drop/open, and
+// the generation counter makes only the newest load-playlist result reach the UI.
+struct PlaylistScanJob {
+    std::vector<std::wstring> paths;
+    bool sendAsLoadPlaylist = false;
+    long long rpcId = -1;
+    uint64_t generation = 0;
+};
+
+static constexpr int kPlaylistScanWorkers = 2;
+static std::mutex g_scanMutex;
+static std::condition_variable g_scanCv;
+static std::deque<PlaylistScanJob> g_scanQueue;
+static std::vector<std::thread> g_scanWorkers;
+static bool g_scanStop = false;
+static uint64_t g_scanGeneration = 0;
+
+static void PlaylistScanWorker() {
+    for (;;) {
+        PlaylistScanJob job;
+        {
+            std::unique_lock<std::mutex> lock(g_scanMutex);
+            g_scanCv.wait(lock, [] { return g_scanStop || !g_scanQueue.empty(); });
+            if (g_scanStop) return;
+            job = std::move(g_scanQueue.front());
+            g_scanQueue.pop_front();
+        }
+
+        std::string playlistJson;
+        bool ok = true;
+        try {
+            Utils::PlaylistResult res = Utils::BuildPlaylistData(job.paths);
+            playlistJson = BuildLoadPlaylistJson(res);
+        } catch (...) {
+            ok = false;
+        }
+
+        bool shouldPost = false;
+        {
+            std::lock_guard<std::mutex> lock(g_scanMutex);
+            shouldPost = !g_scanStop &&
+                (ok || !job.sendAsLoadPlaylist) &&
+                (!job.sendAsLoadPlaylist || job.generation == g_scanGeneration);
+        }
+        if (!shouldPost) continue;
+
+        if (job.sendAsLoadPlaylist) {
+            PostWebMessage(playlistJson);
+        } else {
+            PostWebMessage("{\"type\":\"rpc-response\",\"id\":" + std::to_string(job.rpcId) +
+                           ",\"result\":" + (ok ? playlistJson : std::string("null")) + "}");
+        }
+    }
+}
+
+static void RunPlaylistScanAsync(std::vector<std::wstring> paths, bool sendAsLoadPlaylist, long long rpcId = -1) {
+    {
+        std::lock_guard<std::mutex> lock(g_scanMutex);
+        if (g_scanWorkers.empty()) {
+            g_scanStop = false;
+            g_scanWorkers.reserve(kPlaylistScanWorkers);
+            for (int i = 0; i < kPlaylistScanWorkers; ++i) {
+                g_scanWorkers.emplace_back(PlaylistScanWorker);
+            }
+        }
+
+        PlaylistScanJob job;
+        job.paths = std::move(paths);
+        job.sendAsLoadPlaylist = sendAsLoadPlaylist;
+        job.rpcId = rpcId;
+        if (sendAsLoadPlaylist) {
+            job.generation = ++g_scanGeneration;
+            // Pending media-open scans are stale now: the newest request wins.
+            g_scanQueue.erase(
+                std::remove_if(g_scanQueue.begin(), g_scanQueue.end(),
+                    [](const PlaylistScanJob& pending) { return pending.sendAsLoadPlaylist; }),
+                g_scanQueue.end());
+        }
+        g_scanQueue.push_back(std::move(job));
+    }
+    g_scanCv.notify_all();
+}
+
+static void JoinPlaylistScans() {
+    std::vector<std::thread> workers;
+    {
+        std::lock_guard<std::mutex> lock(g_scanMutex);
+        g_scanStop = true;
+        g_scanQueue.clear();
+        workers.swap(g_scanWorkers);
+    }
+    g_scanCv.notify_all();
+    for (auto& worker : workers) {
+        if (worker.joinable()) worker.join();
+    }
+}
+
 static void PostWebMessage(const std::string& jsonMsg) {
     if (g_app) {
         g_app->PostTask([jsonMsg]() {
@@ -243,10 +377,7 @@ static void DispatchInitialFile(const std::wstring& path) {
     std::wstring clean = Utils::CleanPath(path);
     if (clean.empty()) return;
 
-    auto res = Utils::BuildPlaylistData({ clean });
-    if (res.playlist.empty()) return;
-
-    PostWebMessage(BuildLoadPlaylistJson(res));
+    RunPlaylistScanAsync({ clean }, true);
 }
 
 static void SaveCurrentNormalRectIfApplicable() {
@@ -347,14 +478,13 @@ static void OpenNativeFileDialog() {
     std::vector<wchar_t> filename(32768, L'\0');
     OPENFILENAMEW ofn = { sizeof(ofn) };
     ofn.hwndOwner = g_hVideoWnd;
-    ofn.lpstrFilter = L"Media Files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.wmv;*.flv;*.ts;*.m2ts;*.mts;*.vob;*.m4v;*.3gp;*.mpg;*.mpeg;*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac;*.opus;*.wma;*.alac;*.ac3;*.eac3;*.dts;*.dtshd;*.truehd;*.thd;*.mka\0All Files\0*.*\0";
+    ofn.lpstrFilter = L"Media Files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.wmv;*.flv;*.ts;*.m2ts;*.mts;*.vob;*.m4v;*.3gp;*.mpg;*.mpeg;*.iso;*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac;*.opus;*.wma;*.alac;*.ac3;*.eac3;*.dts;*.dtshd;*.truehd;*.thd;*.mka\0All Files\0*.*\0";
     ofn.lpstrFile = filename.data();
     ofn.nMaxFile = static_cast<DWORD>(filename.size());
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
 
     if (GetOpenFileNameW(&ofn)) {
-        auto res = Utils::BuildPlaylistData({ filename.data() });
-        PostWebMessage(BuildLoadPlaylistJson(res));
+        RunPlaylistScanAsync({ std::wstring(filename.data()) }, true);
     }
 }
 
@@ -660,9 +790,7 @@ static void HandleWebMessage(const std::string& rawJson) {
             wpaths.push_back(Utils::Utf8ToUtf16(rp));
         }
 
-        auto playlistRes = Utils::BuildPlaylistData(wpaths);
-        PostWebMessage("{\"type\":\"rpc-response\",\"id\":" + std::to_string(id) +
-            ",\"result\":" + BuildLoadPlaylistJson(playlistRes) + "}");
+        RunPlaylistScanAsync(std::move(wpaths), false, id);
     }
 }
 
@@ -710,8 +838,7 @@ public:
                 }
                 GlobalUnlock(stg.hGlobal);
                 if (!paths.empty()) {
-                    auto res = Utils::BuildPlaylistData(paths);
-                    PostWebMessage(BuildLoadPlaylistJson(res));
+                    RunPlaylistScanAsync(std::move(paths), true);
                 }
             }
             ReleaseStgMedium(&stg);
@@ -1166,6 +1293,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int) {
             Sleep(10);
         }
     }
+
+    JoinPlaylistScans();
 
     if (g_hUiWnd) RevokeDragDrop(g_hUiWnd);
     RevokeDragDrop(g_hVideoWnd);
