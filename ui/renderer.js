@@ -299,6 +299,7 @@
                             el.durationEl.textContent = App.Utils.formatTime(state.mediaDuration);
                             App.Timeline.updateProgressBarFill(parseFloat(el.progressBar.value));
                             App.Timeline.renderMarkers();
+                            App.Thumbnails.onDuration(state.mediaDuration);
                             if (state.pendingResumeTime > 0 && state.mediaDuration > 0) {
                                 App.Main.applyPendingResume();
                             }
@@ -447,7 +448,7 @@
                         window.mpvAPI.setProperty('pause', false);
                     }
 
-                    window.mpvAPI.requestThumbnail(0);
+                    App.Thumbnails.warm();
                 }
             });
         },

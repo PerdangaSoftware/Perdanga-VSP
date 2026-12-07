@@ -697,7 +697,12 @@ static void HandleWebMessage(const std::string& rawJson) {
             if (FindJsonNumber(rawJson, "reqId", reqIdNum)) {
                 reqId = static_cast<uint64_t>(reqIdNum);
             }
-            g_player.RequestThumbnail(time, exact, reqId);
+            int priority = 0;
+            double priorityNum = 0.0;
+            if (FindJsonNumber(rawJson, "priority", priorityNum)) {
+                priority = static_cast<int>(priorityNum);
+            }
+            g_player.RequestThumbnail(time, exact, reqId, priority);
         }
     } else if (type == "mpv-set-property") {
         std::string name = ExtractJsonStringField(rawJson, "name");

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <algorithm>
+#include <chrono>
 
 namespace {
     static const char b64_table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -36,6 +37,181 @@ namespace {
 
     bool IsIsoPath(const std::string& path) {
         return path.size() >= 4 && _stricmp(path.c_str() + path.size() - 4, ".iso") == 0;
+    }
+
+    // ---------------------------------------------------------------------
+    // On-disk thumbnail cache
+    // ---------------------------------------------------------------------
+    constexpr uint64_t THUMB_CACHE_MAX_BYTES = 300ull * 1024 * 1024;
+    constexpr uint64_t THUMB_CACHE_MAX_AGE_SEC = 30ull * 24 * 3600;
+    constexpr size_t THUMB_CACHE_MAX_FILE_BYTES = 500000;
+    // A black screenshot of the not-yet-decoded video is ~1.5 KB; real frames
+    // of even a dark scene stay above 2 KB at this capture size/quality.
+    constexpr DWORD THUMB_PLACEHOLDER_MAX_BYTES = 2000;
+
+    uint64_t Fnv1a(const void* data, size_t len, uint64_t hash = 1469598103934665603ull) {
+        const unsigned char* bytes = static_cast<const unsigned char*>(data);
+        for (size_t i = 0; i < len; ++i) {
+            hash ^= bytes[i];
+            hash *= 1099511628211ull;
+        }
+        return hash;
+    }
+
+    std::wstring ThumbCacheRoot() {
+        PWSTR localAppData = NULL;
+        std::wstring root;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, NULL, &localAppData))) {
+            // The version segment invalidates every cached frame when the
+            // capture format (size/quality) changes.
+            // v2: lookup validates JPEG signature (not size) so dark frames are
+            // cacheable; bump to drop any old black-placeholder entries.
+            root = (std::filesystem::path(localAppData) / L"Perdanga VSP" / L"thumb-cache" / L"v2_320x180_q55").wstring();
+            CoTaskMemFree(localAppData);
+        }
+        return root;
+    }
+
+    std::wstring ThumbCacheBucketName(double time, bool exact) {
+        // Exact frames are keyed at 100 ms; preview/storyboard frames at one
+        // second. mpv reports a slightly different duration on every load
+        // (tens of ms), which shifts slot centres over time - a coarser key
+        // still finds the frame from a previous session instead of recapturing
+        // the whole timeline.
+        const double scale = exact ? 10.0 : 1.0;
+        const long long bucket = static_cast<long long>(std::llround((std::max)(0.0, time) * scale));
+        return std::to_wstring(bucket) + (exact ? L"_e_" : L"_k_");
+    }
+
+    // Cache directory for one media file, keyed by path + size + mtime. Returns
+    // an empty string when the file cannot be stat'ed (network path gone etc.).
+    std::wstring BuildThumbCacheDir(const std::string& filePath) {
+        const std::wstring root = ThumbCacheRoot();
+        if (root.empty()) return std::wstring();
+
+        const std::wstring pathW = Utils::Utf8ToUtf16(filePath);
+        WIN32_FILE_ATTRIBUTE_DATA attrs{};
+        if (!GetFileAttributesExW(pathW.c_str(), GetFileExInfoStandard, &attrs)) return std::wstring();
+
+        const uint64_t size = (static_cast<uint64_t>(attrs.nFileSizeHigh) << 32) | attrs.nFileSizeLow;
+        const uint64_t mtime = (static_cast<uint64_t>(attrs.ftLastWriteTime.dwHighDateTime) << 32) | attrs.ftLastWriteTime.dwLowDateTime;
+
+        uint64_t hash = Fnv1a(filePath.data(), filePath.size());
+        hash = Fnv1a(&size, sizeof(size), hash);
+        hash = Fnv1a(&mtime, sizeof(mtime), hash);
+
+        wchar_t name[32];
+        swprintf_s(name, L"%016llx", hash);
+        std::filesystem::path dir = std::filesystem::path(root) / name;
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        if (ec) return std::wstring();
+        return dir.wstring();
+    }
+
+    bool ThumbCacheLookup(const std::wstring& dir, double time, bool exact,
+                          std::vector<unsigned char>& out, double& actualTime) {
+        if (dir.empty()) return false;
+
+        const std::wstring prefix = ThumbCacheBucketName(time, exact);
+        WIN32_FIND_DATAW findData{};
+        const std::wstring pattern = dir + L"\\" + prefix + L"*.jpg";
+        HANDLE hFind = FindFirstFileW(pattern.c_str(), &findData);
+        if (hFind == INVALID_HANDLE_VALUE) return false;
+        const std::wstring fileName = findData.cFileName;
+        FindClose(hFind);
+
+        // <bucket>_<mode>_<actualMs>.jpg
+        const size_t lastSep = fileName.rfind(L'_');
+        const size_t dot = fileName.rfind(L'.');
+        if (lastSep == std::wstring::npos || dot == std::wstring::npos || dot <= lastSep + 1) return false;
+        actualTime = static_cast<double>(_wtoi64(fileName.substr(lastSep + 1, dot - lastSep - 1).c_str())) / 1000.0;
+
+        const std::wstring fullPath = dir + L"\\" + fileName;
+        HANDLE hFile = CreateFileW(fullPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+        if (hFile == INVALID_HANDLE_VALUE) return false;
+
+        LARGE_INTEGER size{};
+        if (!GetFileSizeEx(hFile, &size) || size.QuadPart < 4 || size.QuadPart > static_cast<LONGLONG>(THUMB_CACHE_MAX_FILE_BYTES)) {
+            CloseHandle(hFile);
+            return false;
+        }
+        out.resize(static_cast<size_t>(size.QuadPart));
+        DWORD bytesRead = 0;
+        const BOOL ok = ReadFile(hFile, out.data(), static_cast<DWORD>(out.size()), &bytesRead, NULL);
+        CloseHandle(hFile);
+        // Size is not a validity test here: a dark scene legitimately compresses
+        // to a couple of KB. Check the JPEG signature instead.
+        if (!ok || bytesRead != out.size() || out[0] != 0xFF || out[1] != 0xD8) {
+            out.clear();
+            return false;
+        }
+        return true;
+    }
+
+    void ThumbCacheStore(const std::wstring& dir, double time, bool exact, double actualTime,
+                         const unsigned char* data, size_t len) {
+        if (dir.empty() || !data || len == 0) return;
+
+        const long long actualMs = static_cast<long long>(std::llround((std::max)(0.0, actualTime) * 1000.0));
+        const std::wstring fileName = ThumbCacheBucketName(time, exact) + std::to_wstring(actualMs) + L".jpg";
+        const std::wstring finalPath = dir + L"\\" + fileName;
+        const std::wstring tmpPath = finalPath + L".tmp";
+
+        HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
+        if (hFile == INVALID_HANDLE_VALUE) return;
+        DWORD written = 0;
+        const BOOL ok = WriteFile(hFile, data, static_cast<DWORD>(len), &written, NULL);
+        CloseHandle(hFile);
+        if (!ok || written != len) {
+            DeleteFileW(tmpPath.c_str());
+            return;
+        }
+        MoveFileExW(tmpPath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+
+    void ThumbCacheTrim(const std::wstring& root, uint64_t maxBytes, uint64_t maxAgeSec) {
+        if (root.empty()) return;
+
+        std::error_code ec;
+        if (!std::filesystem::exists(root, ec)) return;
+
+        struct Entry {
+            std::filesystem::path path;
+            uint64_t size = 0;
+            std::filesystem::file_time_type mtime{};
+        };
+        std::vector<Entry> entries;
+        uint64_t total = 0;
+        const auto now = std::filesystem::file_time_type::clock::now();
+        const auto maxAge = std::chrono::seconds(static_cast<long long>(maxAgeSec));
+
+        for (auto it = std::filesystem::recursive_directory_iterator(
+                 root, std::filesystem::directory_options::skip_permission_denied, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            std::error_code fileEc;
+            if (!it->is_regular_file(fileEc)) continue;
+            const uint64_t size = static_cast<uint64_t>(it->file_size(fileEc));
+            const auto mtime = it->last_write_time(fileEc);
+            if (fileEc) continue;
+            if (now - mtime > maxAge) {
+                std::error_code delEc;
+                std::filesystem::remove(it->path(), delEc);
+                continue;
+            }
+            entries.push_back({ it->path(), size, mtime });
+            total += size;
+        }
+
+        if (total <= maxBytes || entries.empty()) return;
+        std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+            return a.mtime < b.mtime;
+        });
+        for (const auto& entry : entries) {
+            if (total <= maxBytes) break;
+            std::error_code delEc;
+            if (std::filesystem::remove(entry.path, delEc)) total -= entry.size;
+        }
     }
 }
 
@@ -278,9 +454,13 @@ void MpvPlayer::LoadFile(const std::string& filePath) {
     mpv_command_async(m_mpv, 0, cmd);
 
     if (m_thumbMpv) {
+        // File identity for the on-disk cache (path + size + mtime); built
+        // outside the mutex because it hits the filesystem.
+        std::wstring cacheDir = BuildThumbCacheDir(filePath);
+
         std::lock_guard<std::mutex> lock(m_thumbMutex);
-        m_pendingThumbTime = -1.0;
-        m_hasPendingThumbRequest.store(false, std::memory_order_relaxed);
+        m_thumbQueue.clear();
+        m_thumbCacheDirW = std::move(cacheDir);
         // Invalidate any frame the worker is still producing for the old file.
         m_thumbGeneration.fetch_add(1, std::memory_order_relaxed);
         const char* tcmd[] = { "loadfile", filePath.c_str(), "replace", NULL };
@@ -304,14 +484,33 @@ bool MpvPlayer::RetryIsoLoadAfterError() {
     return true;
 }
 
-void MpvPlayer::RequestThumbnail(double time, bool exact, uint64_t reqId) {
+void MpvPlayer::RequestThumbnail(double time, bool exact, uint64_t reqId, int priority) {
+    priority = (std::max)(0, (std::min)(2, priority));
     {
         std::lock_guard<std::mutex> lock(m_thumbMutex);
-        m_pendingThumbTime = time;
-        m_pendingThumbExact = exact;
-        m_pendingThumbReqId = reqId;
-        m_latestReqId.store(reqId, std::memory_order_relaxed);
-        m_hasPendingThumbRequest.store(true, std::memory_order_relaxed);
+        if (priority == 0) {
+            // Hover requests supersede each other: only the newest one matters.
+            m_thumbQueue.erase(std::remove_if(m_thumbQueue.begin(), m_thumbQueue.end(),
+                [](const ThumbRequest& request) { return request.priority == 0; }),
+                m_thumbQueue.end());
+            if (reqId > 0) {
+                m_latestHighReqId.store(reqId, std::memory_order_relaxed);
+            }
+        } else {
+            // Drop duplicate low-priority work for the same position.
+            for (auto it = m_thumbQueue.begin(); it != m_thumbQueue.end(); ) {
+                if (it->priority == priority && it->exact == exact && std::abs(it->time - time) < 0.1) {
+                    it = m_thumbQueue.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
+        if (m_thumbQueue.size() >= 32) {
+            m_thumbQueue.erase(m_thumbQueue.begin());
+        }
+        m_thumbQueue.push_back(ThumbRequest{ time, exact, reqId, priority });
     }
     m_thumbCv.notify_one();
 }
@@ -334,99 +533,187 @@ bool MpvPlayer::GetVideoDimensions(int& width, int& height) const {
 }
 
 void MpvPlayer::ThumbnailLoop() {
+    // Trim the disk cache once, before any frame work starts.
+    ThumbCacheTrim(ThumbCacheRoot(), THUMB_CACHE_MAX_BYTES, THUMB_CACHE_MAX_AGE_SEC);
+
     while (m_running.load(std::memory_order_acquire)) {
-        double targetTime = -1.0;
-        bool isExact = false;
-        uint64_t targetReqId = 0;
+        ThumbRequest request;
         uint64_t generation = 0;
+        std::wstring cacheDir;
         {
             std::unique_lock<std::mutex> lock(m_thumbMutex);
             m_thumbCv.wait(lock, [this]() {
-                return !m_running.load(std::memory_order_acquire) || m_hasPendingThumbRequest.load(std::memory_order_relaxed);
+                return !m_running.load(std::memory_order_acquire) || !m_thumbQueue.empty();
             });
             if (!m_running.load(std::memory_order_acquire)) break;
-            targetTime = m_pendingThumbTime;
-            isExact = m_pendingThumbExact;
-            targetReqId = m_pendingThumbReqId;
+
+            // Highest priority wins (0 = hover, 1 = prefetch, 2 = storyboard);
+            // within a priority the newest request wins.
+            size_t best = 0;
+            for (size_t i = 1; i < m_thumbQueue.size(); ++i) {
+                const ThumbRequest& candidate = m_thumbQueue[i];
+                const ThumbRequest& current = m_thumbQueue[best];
+                if (candidate.priority < current.priority ||
+                    (candidate.priority == current.priority && candidate.reqId > current.reqId)) {
+                    best = i;
+                }
+            }
+            request = m_thumbQueue[best];
+            m_thumbQueue.erase(m_thumbQueue.begin() + static_cast<std::ptrdiff_t>(best));
             generation = m_thumbGeneration.load(std::memory_order_relaxed);
-            m_hasPendingThumbRequest.store(false, std::memory_order_relaxed);
+            cacheDir = m_thumbCacheDirW;
         }
 
-        if (!m_thumbMpv || targetTime < 0) continue;
-        if (targetReqId > 0 && targetReqId < m_latestReqId.load(std::memory_order_relaxed)) continue;
+        if (!m_thumbMpv || request.time < 0) continue;
+
+        const double targetTime = request.time;
+        const bool isExact = request.exact;
+        const uint64_t targetReqId = request.reqId;
 
         std::ostringstream ss;
         ss.precision(3);
         ss << std::fixed << targetTime;
-        std::string timeStr = ss.str();
+        const std::string timeStr = ss.str();
         const char* seekMode = isExact ? "absolute+exact" : "absolute+keyframes";
         const char* seekCmd[] = { "seek", timeStr.c_str(), seekMode, NULL };
-        mpv_command(m_thumbMpv, seekCmd);
+        const char* ssCmd[] = { "screenshot-to-file", m_tempThumbPath.c_str(), "video", NULL };
 
-        // The deadline starts after the command returns: for exact seeks
-        // mpv_command can itself block until the seek is processed.
-        const ULONGLONG seekStart = GetTickCount64();
-        const ULONGLONG deadline = seekStart + (isExact ? 3000 : 1500);
-        bool seekOk = false;
-        while (GetTickCount64() < deadline) {
-            if (m_hasPendingThumbRequest.load(std::memory_order_relaxed)) break;
-            if (targetReqId > 0 && targetReqId < m_latestReqId.load(std::memory_order_relaxed)) break;
-            if (m_thumbGeneration.load(std::memory_order_relaxed) != generation) break;
-            mpv_event* ev = mpv_wait_event(m_thumbMpv, 0.01);
-            if (!m_running.load(std::memory_order_acquire)) break;
-            if (ev && ev->event_id == MPV_EVENT_PLAYBACK_RESTART) {
-                seekOk = true;
-                break;
+        // A request must not be published once a newer hover arrived (which
+        // supersedes even a queued prefetch) or the file changed underneath us.
+        auto isStale = [&]() {
+            const uint64_t latestHigh = m_latestHighReqId.load(std::memory_order_relaxed);
+            return m_thumbGeneration.load(std::memory_order_relaxed) != generation ||
+                   (targetReqId > 0 && latestHigh > targetReqId) ||
+                   !m_running.load(std::memory_order_acquire);
+        };
+
+        auto emitFrame = [&](const unsigned char* data, size_t len, double actualTime) {
+            std::ostringstream actualSs;
+            actualSs.precision(3);
+            actualSs << std::fixed << actualTime;
+
+            std::string jsonStr;
+            jsonStr.reserve(len * 2 + 160);
+            jsonStr += "{\"type\":\"thumbnail-ready\",\"reqId\":";
+            jsonStr += std::to_string(targetReqId);
+            jsonStr += ",\"time\":";
+            jsonStr += actualSs.str();
+            jsonStr += ",\"requestedTime\":";
+            jsonStr += timeStr;
+            jsonStr += ",\"data\":\"data:image/jpeg;base64,";
+            Base64EncodeAppend(data, len, jsonStr);
+            jsonStr += "\"}";
+
+            std::lock_guard<std::mutex> lock(m_cbMutex);
+            if (m_eventCallback) {
+                m_eventCallback(jsonStr);
+            }
+        };
+
+        // 1) Memory of the previous sessions: serve from disk without seeking.
+        {
+            double cachedActual = 0.0;
+            std::vector<unsigned char> cachedBytes;
+            if (!isStale() && ThumbCacheLookup(cacheDir, targetTime, isExact, cachedBytes, cachedActual)) {
+                if (isStale()) continue;
+                emitFrame(cachedBytes.data(), cachedBytes.size(), cachedActual);
+                continue;
             }
         }
 
-        if (!seekOk) continue;
-        if (m_hasPendingThumbRequest.load(std::memory_order_relaxed)) continue;
-        if (targetReqId > 0 && targetReqId < m_latestReqId.load(std::memory_order_relaxed)) continue;
-        if (m_thumbGeneration.load(std::memory_order_relaxed) != generation) continue;
+        bool frameReady = false;
+        for (int attempt = 0; attempt < 3 && !frameReady; ++attempt) {
+            if (isStale()) break;
 
-        double actualTime = targetTime;
-        mpv_get_property(m_thumbMpv, "time-pos", MPV_FORMAT_DOUBLE, &actualTime);
+            // Drop events left over from the previous request: an extra
+            // PLAYBACK_RESTART would otherwise be mistaken for this seek's and
+            // make the frame look like it landed at the old position.
+            while (true) {
+                mpv_event* stale = mpv_wait_event(m_thumbMpv, 0);
+                if (!stale || stale->event_id == MPV_EVENT_NONE) break;
+            }
 
-        const char* ssCmd[] = { "screenshot-to-file", m_tempThumbPath.c_str(), "video", NULL };
-        if (mpv_command(m_thumbMpv, ssCmd) >= 0) {
-            if (m_hasPendingThumbRequest.load(std::memory_order_relaxed)) continue;
-            if (targetReqId > 0 && targetReqId < m_latestReqId.load(std::memory_order_relaxed)) continue;
-            HANDLE hFile = CreateFileW(m_tempThumbPathW.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-            if (hFile != INVALID_HANDLE_VALUE) {
+            int seekRc = mpv_command(m_thumbMpv, seekCmd);
+            if (seekRc < 0) {
+                // A seek racing the thumbnail instance's loadfile fails with
+                // MPV_ERROR_COMMAND (-12); wait for the load and retry once.
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                continue;
+            }
+
+            // The deadline starts after the command returns: for exact seeks
+            // mpv_command can itself block until the seek is processed.
+            const ULONGLONG seekStart = GetTickCount64();
+            const ULONGLONG deadline = seekStart + (isExact ? 3000 : 1500);
+            bool seekOk = false;
+            while (GetTickCount64() < deadline) {
+                if (isStale()) break;
+                mpv_event* ev = mpv_wait_event(m_thumbMpv, 0.01);
+                if (!m_running.load(std::memory_order_acquire)) break;
+                if (ev && ev->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+                    seekOk = true;
+                    break;
+                }
+            }
+
+            if (!seekOk) break;
+            if (isStale()) break;
+
+            double actualTime = targetTime;
+            mpv_get_property(m_thumbMpv, "time-pos", MPV_FORMAT_DOUBLE, &actualTime);
+
+            // A seek issued while the thumbnail instance is still loading the
+            // file can be answered by the load's own PLAYBACK_RESTART: the
+            // property then still reads the start of the file. Wait for the
+            // load to settle and seek again instead of capturing frame 0.
+            const bool landedFarFromTarget =
+                std::abs(actualTime - targetTime) > (isExact ? 1.0 : 15.0);
+            const bool loadRace = targetTime > 2.0 && actualTime < 1.0;
+            if (landedFarFromTarget || loadRace) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(120));
+                continue;
+            }
+
+            for (int shotAttempt = 0; shotAttempt < 3 && !frameReady; ++shotAttempt) {
+                if (isStale()) break;
+
+                // Never read a frame left over from a previous request if this
+                // screenshot fails to write a new file.
+                DeleteFileW(m_tempThumbPathW.c_str());
+                if (mpv_command(m_thumbMpv, ssCmd) < 0) break;
+                if (isStale()) break;
+
+                HANDLE hFile = CreateFileW(m_tempThumbPathW.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+                if (hFile == INVALID_HANDLE_VALUE) break;
+
                 DWORD fileSize = GetFileSize(hFile, NULL);
-                if (fileSize > 0 && fileSize < 500000) {
+                bool haveFrame = false;
+                if (fileSize > 0 && fileSize < THUMB_CACHE_MAX_FILE_BYTES) {
                     m_thumbBuffer.resize(fileSize);
                     DWORD bytesRead = 0;
                     if (ReadFile(hFile, m_thumbBuffer.data(), fileSize, &bytesRead, NULL) && bytesRead == fileSize) {
-                        if (m_hasPendingThumbRequest.load(std::memory_order_relaxed) || (targetReqId > 0 && targetReqId < m_latestReqId.load(std::memory_order_relaxed)) ||
-                            m_thumbGeneration.load(std::memory_order_relaxed) != generation) {
+                        if (isStale()) {
                             CloseHandle(hFile);
-                            continue;
+                            break;
                         }
-                        std::ostringstream actualSs;
-                        actualSs.precision(3);
-                        actualSs << std::fixed << actualTime;
-                        std::string actualTimeStr = actualSs.str();
-
-                        std::string jsonStr;
-                        jsonStr.reserve(fileSize * 2 + 160);
-                        jsonStr += "{\"type\":\"thumbnail-ready\",\"reqId\":";
-                        jsonStr += std::to_string(targetReqId);
-                        jsonStr += ",\"time\":";
-                        jsonStr += actualTimeStr;
-                        jsonStr += ",\"requestedTime\":";
-                        jsonStr += timeStr;
-                        jsonStr += ",\"data\":\"data:image/jpeg;base64,";
-                        Base64EncodeAppend(m_thumbBuffer.data(), bytesRead, jsonStr);
-                        jsonStr += "\"}";
-                        std::lock_guard<std::mutex> lock(m_cbMutex);
-                        if (m_eventCallback) {
-                            m_eventCallback(jsonStr);
+                        // A screenshot taken before mpv has decoded the new
+                        // position is a ~1.5 KB black placeholder. Real dark
+                        // frames are larger (>= 2 KB at this capture size). Do
+                        // not store a placeholder - a missing thumb is better
+                        // than a wrong cached one.
+                        if (fileSize >= THUMB_PLACEHOLDER_MAX_BYTES) {
+                            ThumbCacheStore(cacheDir, targetTime, isExact, actualTime, m_thumbBuffer.data(), bytesRead);
+                            emitFrame(m_thumbBuffer.data(), bytesRead, actualTime);
+                            haveFrame = true;
                         }
                     }
                 }
                 CloseHandle(hFile);
+                if (haveFrame) {
+                    frameReady = true;
+                } else if (shotAttempt < 2) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                }
             }
         }
     }

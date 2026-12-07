@@ -133,7 +133,7 @@
         loadFile: (path) => postToHost({ type: 'mpv-load', path }),
         command: (args) => postToHost({ type: 'mpv-command', args }),
         seek: (time, absolute, exact = true) => postToHost({ type: 'mpv-seek', time, absolute, exact }),
-        requestThumbnail: (time, exact = false, reqId = 0) => postToHost({ type: 'request-thumbnail', time, exact, reqId }),
+        requestThumbnail: (time, exact = false, reqId = 0, priority = 0) => postToHost({ type: 'request-thumbnail', time, exact, reqId, priority }),
         setProperty: (name, value) => postToHost({ type: 'mpv-set-property', name, value }),
         observeProperty: () => {},
         setRenderSize: () => {},

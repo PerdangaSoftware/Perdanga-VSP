@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include <deque>
 #include <thread>
 #include <atomic>
 #include <mutex>
@@ -31,10 +32,18 @@ public:
     mpv_handle* GetHandle() const { return m_mpv; }
     bool IsPaused() const { return m_isPaused.load(std::memory_order_relaxed); }
 
-    void RequestThumbnail(double time, bool exact = false, uint64_t reqId = 0);
+    void RequestThumbnail(double time, bool exact = false, uint64_t reqId = 0, int priority = 0);
     bool GetVideoDimensions(int& width, int& height) const;
 
 private:
+    // Thumbnail work queue. priority: 0 = hover, 1 = prefetch, 2 = storyboard.
+    struct ThumbRequest {
+        double time = -1.0;
+        bool exact = false;
+        uint64_t reqId = 0;
+        int priority = 0;
+    };
+
     void EventLoop();
     void ThumbnailLoop();
     bool RetryIsoLoadAfterError();
@@ -61,12 +70,10 @@ private:
     std::string m_tempThumbPath;      // UTF-8, passed to libmpv
     std::wstring m_tempThumbPathW;    // Win32 file APIs
     std::wstring m_tempThumbDirW;     // temp directory to clean up
-    double m_pendingThumbTime = -1.0;
-    bool m_pendingThumbExact = false;
-    uint64_t m_pendingThumbReqId = 0;
-    std::atomic<bool> m_hasPendingThumbRequest{ false };
-    std::atomic<uint64_t> m_latestReqId{ 0 };
+    std::deque<ThumbRequest> m_thumbQueue;
+    std::atomic<uint64_t> m_latestHighReqId{ 0 };
     std::atomic<uint64_t> m_thumbGeneration{ 0 };
+    std::wstring m_thumbCacheDirW;    // per-file on-disk thumbnail cache directory
     std::vector<unsigned char> m_thumbBuffer;
 
     // ISO images need bd:// / dvd:// with the image path as the disc device.
