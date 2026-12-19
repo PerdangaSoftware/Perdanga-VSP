@@ -26,12 +26,11 @@
 ## Features
 
 - **Direct3D 11 Native Output:** Video rendered directly into the native Win32 window via `libmpv` with hardware VSync synchronization (`d3d11-sync-interval=1`) and `video-sync=display-resample`.
-- **Ultralight 2.0 WebCore Engine:** Lightweight, high-performance HTML5/CSS3 user interface powered by pure in-process WebKit, reducing RAM consumption to ~65–100 MB and spawning zero background Chromium helper processes.
+- **Ultralight 2.0 WebCore Engine:** Lightweight, high-performance HTML5/CSS3 user interface powered by pure in-process WebKit (~186 MB installed, ~52 MB setup), spawning zero background Chromium helper processes.
 - **Packaged In-Memory UI (`ui.pak`):** All HTML, CSS, JavaScript, and icon resources are compiled into a single binary archive and loaded directly via a custom virtual file system, eliminating loose text files in the installation directory.
-- **YouTube-Style Discrete Storyboard Preview:** Hovering over the timeline provides millisecond-precise timestamps, frame numbers, chapter badges, and adaptive aspect-ratio frame previews with discrete spatial quantization, zero-flicker double-buffered caching, and lookahead prefetching.
-- **Heavy 4K / Remux Playback Engine:** Optimized background demuxing buffers and decoding pipelines handle 50GB+ ultra-high-bitrate HEVC and Dolby Vision media smoothly with zero playback stutter during rapid scrubbing.
-- **Transparent Glass UI:** Modern glassmorphism aesthetic with subtle blur effects, curated accent color palette with native Windows color picker integration, and borderless window snapping.
-- **Single-Instance Win32 Architecture:** Opening files from File Explorer immediately routes them into the active running instance with no duplicate processes.
+- **Zero-Disk In-Memory Frame Preview:** Hovering or dragging along the timeline renders frames directly from RAM (`screenshot-raw` → in-memory BMP via virtual `PakFileSystem` → GPU `ctx.drawImage`) with millisecond timestamps, frame numbers, chapter titles, 3-tier priority scheduling, directional lookahead prefetching, adaptive background warmup, and a true-LRU cache.
+- **Heavy 4K / Remux Playback Engine:** Optimized demuxing buffers and decoding pipelines handle 35–50GB+ high-bitrate HEVC and Dolby Vision remuxes smoothly with clean YouTube-style drag scrubbing and zero open-GOP pixelation.
+- **Minimalist Transparent Glass UI:** Clean dark interface with subtle blur effects, curated accent color palette (Nordic Teal default) with native Windows color picker integration, and smooth non-modal window dragging.
 - **Full Subtitle & Audio Engine:** Switch embedded audio and subtitle tracks on the fly, adjust delay (`-0.1s / +0.1s`), customize vertical positioning, and load external `.srt`/`.vtt`/`.ass`/`.mka` files via file dialog or drag-and-drop.
 
 ---
@@ -100,8 +99,9 @@ Perdanga VSP/
 ├── ui/                     # Web Frontend Source Files (Packed into ui.pak during build)
 │   ├── index.html          # Application layout and modals
 │   ├── styles.css          # Glassmorphism styling and animation
-│   ├── renderer.js         # UI logic, timeline controller, and state management
-│   ├── thumbnails.js       # Discrete storyboard preview scheduler & preloaded canvas cache
+│   ├── renderer.js         # UI lifecycle, main menu animation, and player controller
+│   ├── state.js            # Shared frontend state and DOM element registry
+│   ├── thumbnails.js       # In-memory BMP storyboard renderer, LRU cache, and prefetch scheduler
 │   ├── timeline.js         # Timeline seekbar controller & chapter marks
 │   ├── playlist.js         # Media playlist controller & queue
 │   ├── tracks.js           # Subtitle & audio track manager
