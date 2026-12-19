@@ -54,6 +54,11 @@ static js::API g_api{ "app" };
 static bool g_isFullscreen = false;
 static RECT g_normalRect = { 100, 100, 1124, 676 };
 static bool g_isAppReady = false;
+static bool g_isDraggingWindow = false;
+static bool g_dragWasMaximized = false;
+static bool g_suppressMoveSync = false;
+static POINT g_dragStartCursor = { 0, 0 };
+static RECT g_dragStartWinRect = { 0, 0, 0, 0 };
 static std::wstring g_pendingInitialArg;
 static HICON g_hIconBig = NULL;
 static HICON g_hIconSmall = NULL;
@@ -380,7 +385,105 @@ static void SynchronizeUiWindowPos() {
         SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
 }
 
+static void EndWindowDrag() {
+    if (!g_isDraggingWindow) return;
+    g_isDraggingWindow = false;
+    g_dragWasMaximized = false;
+    if (GetCapture() == g_hVideoWnd) {
+        ReleaseCapture();
+    }
+    SaveCurrentNormalRectIfApplicable();
+    if (g_hUiWnd) {
+        SetFocus(g_hUiWnd);
+    }
+}
+
+static void BeginWindowDrag() {
+    if (g_isFullscreen || !g_hVideoWnd) return;
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) return;
+    GetCursorPos(&g_dragStartCursor);
+    GetWindowRect(g_hVideoWnd, &g_dragStartWinRect);
+    g_dragWasMaximized = (IsZoomed(g_hVideoWnd) != FALSE);
+    g_isDraggingWindow = true;
+    if (g_hUiWnd) {
+        SendMessageW(g_hUiWnd, WM_CANCELMODE, 0, 0);
+    }
+    SetCapture(g_hVideoWnd);
+}
+
+static void UpdateWindowDrag() {
+    if (!g_isDraggingWindow || !g_hVideoWnd) return;
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+        EndWindowDrag();
+        return;
+    }
+
+    POINT pt;
+    GetCursorPos(&pt);
+    int dx = pt.x - g_dragStartCursor.x;
+    int dy = pt.y - g_dragStartCursor.y;
+
+    if (g_dragWasMaximized) {
+        if (abs(dx) < 4 && abs(dy) < 4) return;
+
+        int maxW = g_dragStartWinRect.right - g_dragStartWinRect.left;
+        double ratio = (maxW > 0)
+            ? static_cast<double>(pt.x - g_dragStartWinRect.left) / static_cast<double>(maxW)
+            : 0.5;
+        if (ratio < 0.1) ratio = 0.1;
+        if (ratio > 0.9) ratio = 0.9;
+
+        int winW = g_normalRect.right - g_normalRect.left;
+        int winH = g_normalRect.bottom - g_normalRect.top;
+        if (winW < 800 || winH < 450) {
+            winW = 1024;
+            winH = 576;
+        }
+
+        ShowWindow(g_hVideoWnd, SW_RESTORE);
+        int newX = pt.x - static_cast<int>(winW * ratio);
+        int newY = pt.y - 16;
+
+        SetWindowPos(g_hVideoWnd, NULL, newX, newY, winW, winH,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+        SynchronizeUiWindowPos();
+        PostWebMessage("{\"type\":\"window-maximize-state\",\"state\":false}");
+
+        g_dragWasMaximized = false;
+        g_dragStartCursor = pt;
+        GetWindowRect(g_hVideoWnd, &g_dragStartWinRect);
+        return;
+    }
+
+    int targetX = g_dragStartWinRect.left + dx;
+    int targetY = g_dragStartWinRect.top + dy;
+
+    RECT cur;
+    GetWindowRect(g_hVideoWnd, &cur);
+    if (cur.left == targetX && cur.top == targetY) return;
+
+    g_suppressMoveSync = true;
+    HDWP hdwp = BeginDeferWindowPos(2);
+    if (hdwp) {
+        hdwp = DeferWindowPos(hdwp, g_hVideoWnd, NULL, targetX, targetY, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (hdwp && g_hUiWnd) {
+        hdwp = DeferWindowPos(hdwp, g_hUiWnd, HWND_TOP, targetX, targetY, 0, 0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+    if (hdwp) {
+        EndDeferWindowPos(hdwp);
+    } else {
+        SetWindowPos(g_hVideoWnd, NULL, targetX, targetY, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SynchronizeUiWindowPos();
+    }
+    g_suppressMoveSync = false;
+}
+
 static void ToggleWindowFullscreen() {
+    EndWindowDrag();
     g_isFullscreen = !g_isFullscreen;
 
     g_player.SetProperty("fullscreen", g_isFullscreen ? "yes" : "no");
@@ -523,7 +626,7 @@ static std::string OpenNativeColorDialog(const std::string& initialHex) {
     cc.lpCustColors = g_customColors;
     cc.Flags = CC_FULLOPEN | CC_RGBINIT;
 
-    COLORREF initColor = RGB(196, 201, 182);
+    COLORREF initColor = RGB(91, 130, 115);
     if (!initialHex.empty() && initialHex[0] == '#') {
         try {
             unsigned long hexVal = std::stoul(initialHex.substr(1), nullptr, 16);
@@ -619,8 +722,7 @@ static void HandleWebMessage(const std::string& rawJson) {
     } else if (type == "window-close") {
         PostMessageW(g_hVideoWnd, WM_CLOSE, 0, 0);
     } else if (type == "window-drag") {
-        ReleaseCapture();
-        SendMessageW(g_hVideoWnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        BeginWindowDrag();
     } else if (type == "window-resize") {
         std::string dir = ExtractJsonStringField(rawJson, "dir");
         int hit = HTCLIENT;
@@ -912,11 +1014,37 @@ static LRESULT CALLBACK VideoWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM
         }
         break;
 
+    case WM_MOUSEMOVE:
+        if (g_isDraggingWindow) {
+            UpdateWindowDrag();
+            return 0;
+        }
+        break;
+
+    case WM_LBUTTONUP:
+        if (g_isDraggingWindow) {
+            EndWindowDrag();
+            return 0;
+        }
+        break;
+
+    case WM_CAPTURECHANGED:
+        if (g_isDraggingWindow) {
+            EndWindowDrag();
+            return 0;
+        }
+        break;
+
     case WM_EXITSIZEMOVE:
         SaveCurrentNormalRectIfApplicable();
         break;
 
     case WM_MOVE:
+        if (!g_suppressMoveSync) {
+            SynchronizeUiWindowPos();
+        }
+        break;
+
     case WM_SIZE:
         SynchronizeUiWindowPos();
         break;
@@ -1288,12 +1416,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int) {
         }
         if (!running) break;
 
+        if (g_isDraggingWindow) {
+            UpdateWindowDrag();
+        }
+
         if (g_app) {
-            if (!g_app->RunOnce(0.010)) {
+            bool ok = g_app->RunOnce(g_isDraggingWindow ? 0.001 : 0.004);
+            if (!ok) {
                 running = false;
             }
         } else {
-            Sleep(10);
+            Sleep(4);
         }
     }
 

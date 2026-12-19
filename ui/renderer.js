@@ -490,6 +490,65 @@
         }
     };
 
+    function startLogoLevitation() {
+        const el = App.Elements;
+        if (!el || !el.mainLogo || !el.mainLogoCanvas) return;
+
+        const canvas = el.mainLogoCanvas;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        const CSS_SIZE = 136;
+        const PAD_CSS = 8;
+        let lastDpr = 0;
+
+        const renderLogo = () => {
+            const img = el.mainLogo;
+            if (!img || !img.complete || !img.naturalWidth || !img.naturalHeight) return;
+
+            const dpr = Math.max(1, window.devicePixelRatio || 1);
+            const backingSize = Math.round(CSS_SIZE * dpr);
+            const padPx = Math.round(PAD_CSS * dpr);
+            const iconPx = backingSize - padPx * 2;
+
+            if (canvas.width !== backingSize || canvas.height !== backingSize) {
+                canvas.width = backingSize;
+                canvas.height = backingSize;
+            }
+            lastDpr = dpr;
+
+            ctx.clearRect(0, 0, backingSize, backingSize);
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(img, padPx, padPx, iconPx, iconPx);
+        };
+
+        el.mainLogo.addEventListener('load', renderLogo);
+        if (el.mainLogo.complete && el.mainLogo.naturalWidth > 0) {
+            renderLogo();
+        }
+
+        window.addEventListener('resize', () => {
+            const dpr = Math.max(1, window.devicePixelRatio || 1);
+            if (dpr !== lastDpr) {
+                renderLogo();
+            }
+        });
+
+        let startTs = 0;
+        const tick = (now) => {
+            if (el.emptyState && el.emptyState.style.display === 'none') {
+                return;
+            }
+            if (!startTs) startTs = now;
+            const elapsed = (now - startTs) * 0.001;
+            const y = Math.sin(elapsed * 1.55) * 6.5;
+            canvas.style.transform = `translate3d(0, ${y.toFixed(3)}px, 0)`;
+            requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+    }
+
     async function init() {
         App.Main.initWindowControls();
         App.Settings.load();
@@ -500,6 +559,7 @@
         App.Playlist.init();
         App.Main.bindEvents();
         App.Main.exportAPI();
+        startLogoLevitation();
 
         App.State.mpvInitialized = await window.mpvAPI.initialize();
         window.mpvAPI.setProperty('pause', true);

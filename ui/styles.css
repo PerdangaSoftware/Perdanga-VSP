@@ -1,5 +1,5 @@
 :root {
-    --accent: #a5b087;
+    --accent: #5b8273;
     --accent-light: color-mix(in srgb, var(--accent) 70%, white);
     --accent-dark: color-mix(in srgb, var(--accent) 70%, black);
     --accent-glow: color-mix(in srgb, var(--accent) 50%, transparent);
@@ -175,16 +175,21 @@ body.fullscreen #customTitleBar {
 
 
 #emptyState {
-    position: absolute; inset: 0; display: flex; justify-content: center; align-items: center; z-index: 15;
-    background: #0f1013;
-    padding-bottom: 75px; 
+    position: absolute;
+    inset: 0;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    z-index: 15;
+    background: #0d0e11;
+    padding-bottom: 84px;
 }
 .empty-state-content {
     display: flex;
     flex-direction: column;
     justify-content: center;
     align-items: center;
-    gap: 15px;
+    gap: 18px;
     pointer-events: none;
     -webkit-user-select: none !important;
     user-select: none !important;
@@ -193,43 +198,87 @@ body.fullscreen #customTitleBar {
     pointer-events: auto;
 }
 
-.main-logo {
-    width: clamp(100px, 15vw, 150px);
-    height: clamp(100px, 15vw, 150px);
-    object-fit: contain;
-    -webkit-user-drag: none;
-    -webkit-user-select: none;
-    user-select: none;
+.main-logo-stage {
+    position: relative;
+    width: 136px;
+    height: 136px;
+    margin: -8px 0 -8px 0;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    pointer-events: none;
+}
+.main-logo-canvas {
+    width: 136px;
+    height: 136px;
+    display: block;
     pointer-events: none;
     outline: none !important;
     border: none !important;
-    box-shadow: none !important;
-    filter: drop-shadow(0 10px 24px rgba(0, 0, 0, 0.45));
+    will-change: transform;
+    backface-visibility: hidden;
 }
-.main-logo:not([src]), .main-logo[src=""],
+.main-logo-source {
+    position: absolute;
+    width: 0;
+    height: 0;
+    opacity: 0;
+    pointer-events: none;
+}
 .audio-logo:not([src]), .audio-logo[src=""] {
     visibility: hidden;
 }
 .title-glow {
-    font-size: clamp(2rem, 5vw, 3.4rem);
-    font-weight: 800;
-    margin-bottom: 10px;
-    letter-spacing: 0.2px;
-    color: var(--accent);
+    font-size: clamp(1.55rem, 2.8vw, 2.15rem);
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+    color: color-mix(in srgb, var(--accent) 42%, #ffffff 58%);
     -webkit-font-smoothing: antialiased;
-    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.7);
+    text-shadow: none;
 }
 .btn-primary {
-    background: var(--accent-glass); border: 1px solid var(--accent-border); color: var(--accent);
-    padding: clamp(10px, 1.5vw, 14px) clamp(20px, 3vw, 32px); border-radius: 40px; cursor: pointer; font-size: clamp(0.9rem, 1.5vw, 1.1rem); font-weight: 600;
-    transition: all 0.25s ease; backdrop-filter: blur(12px);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    margin-top: 2px;
+    background: color-mix(in srgb, var(--accent) 14%, rgba(255, 255, 255, 0.03));
+    border: 1px solid color-mix(in srgb, var(--accent) 32%, rgba(255, 255, 255, 0.10));
+    color: var(--text-main);
+    padding: 10px 22px;
+    border-radius: 12px;
+    cursor: pointer;
+    font-size: 0.88rem;
+    font-weight: 600;
+    letter-spacing: 0.015em;
+    box-shadow:
+        0 8px 22px rgba(0, 0, 0, 0.32),
+        inset 0 1px 0 rgba(255, 255, 255, 0.09);
+    transition: background 0.2s ease, border-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
 }
-.btn-primary:hover { 
-    background: var(--accent-subtle); border-color: var(--accent); 
-    box-shadow: 0 0 25px var(--accent-glow), 0 0 50px var(--accent-glow-strong); 
-    transform: translateY(-2px); 
+.btn-primary-icon {
+    width: 15px;
+    height: 15px;
+    fill: var(--accent);
+    flex-shrink: 0;
+    transition: transform 0.2s ease;
 }
-.btn-primary:active { transform: scale(0.97); }
+.btn-primary:hover {
+    background: color-mix(in srgb, var(--accent) 24%, rgba(255, 255, 255, 0.05));
+    border-color: color-mix(in srgb, var(--accent) 65%, rgba(255, 255, 255, 0.18));
+    box-shadow:
+        0 10px 26px rgba(0, 0, 0, 0.42),
+        0 0 18px color-mix(in srgb, var(--accent) 20%, transparent),
+        inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    transform: translateY(-1px);
+}
+.btn-primary:hover .btn-primary-icon {
+    transform: scale(1.06);
+}
+.btn-primary:active {
+    transform: translateY(0) scale(0.98);
+}
 
 #audioVisualizer {
     position: absolute; inset: 0; display: none; justify-content: center; align-items: center;

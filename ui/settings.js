@@ -114,7 +114,7 @@
 
             if (el.btnPickColor) {
                 el.btnPickColor.addEventListener('click', async () => {
-                    const current = el.accentColorPicker.value || '#a5b087';
+                    const current = el.accentColorPicker.value || '#5b8273';
                     if (window.electronAPI && window.electronAPI.pickColor) {
                         const picked = await window.electronAPI.pickColor(current);
                         if (picked && /^#[0-9a-fA-F]{6}$/i.test(picked)) {
@@ -176,7 +176,7 @@
             const el = App.Elements;
             const state = App.State;
 
-            const accent = (s.accent || '#a5b087').toLowerCase();
+            const accent = (s.accent || '#5b8273').toLowerCase();
             document.documentElement.style.setProperty('--accent', accent);
             if (el.accentHexInput && document.activeElement !== el.accentHexInput) {
                 el.accentHexInput.value = accent;
@@ -239,7 +239,7 @@
             const el = App.Elements;
             const saved = JSON.parse(localStorage.getItem('perdangaSettings')) || {};
             const defaults = {
-                accent: '#a5b087',
+                accent: '#5b8273',
                 size: '1.0',
                 pos: '100',
                 appIcon: 'ico/GreenOrange.ico',

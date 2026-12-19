@@ -12,6 +12,7 @@
         fileInput: document.getElementById('fileInput'),
         subInput: document.getElementById('subInput'),
         mainLogo: document.getElementById('mainLogo'),
+        mainLogoCanvas: document.getElementById('mainLogoCanvas'),
         audioLogo: document.getElementById('audioLogo'),
 
         nowPlayingBanner: document.getElementById('nowPlayingBanner'),

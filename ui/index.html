@@ -43,9 +43,15 @@
 
         <div id="emptyState">
             <div class="empty-state-content">
-                <img id="mainLogo" alt="" class="main-logo" draggable="false">
+                <div class="main-logo-stage">
+                    <canvas id="mainLogoCanvas" class="main-logo-canvas"></canvas>
+                    <img id="mainLogo" alt="" class="main-logo-source" draggable="false">
+                </div>
                 <div class="title-glow">Perdanga Forever!</div>
-                <label for="fileInput" class="btn-primary">Open Media File</label>
+                <label for="fileInput" class="btn-primary">
+                    <svg class="btn-primary-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>
+                    <span>Open Media File</span>
+                </label>
                 <input type="file" id="fileInput" accept="video/*, audio/*, .mkv, .mp4, .webm, .mp3, .wav, .flac, .ogg, .m4a, .avi, .mov" multiple style="display: none;">
                 <input type="file" id="subInput" accept=".vtt,.srt,.ass" style="display: none;">
             </div>
@@ -257,8 +263,8 @@
                     <div class="setting-group">
                         <label>Accent Color</label>
                         <div class="accent-palette" id="accentPalette">
-                            <button type="button" class="accent-swatch active" data-color="#a5b087" style="background-color: #a5b087;" title="Muted Sage"></button>
-                            <button type="button" class="accent-swatch" data-color="#5b8273" style="background-color: #5b8273;" title="Nordic Teal"></button>
+                            <button type="button" class="accent-swatch" data-color="#a5b087" style="background-color: #a5b087;" title="Muted Sage"></button>
+                            <button type="button" class="accent-swatch active" data-color="#5b8273" style="background-color: #5b8273;" title="Nordic Teal"></button>
                             <button type="button" class="accent-swatch" data-color="#4c778a" style="background-color: #4c778a;" title="Ocean Slate"></button>
                             <button type="button" class="accent-swatch" data-color="#636b8e" style="background-color: #636b8e;" title="Dusty Indigo"></button>
                             <button type="button" class="accent-swatch" data-color="#82627a" style="background-color: #82627a;" title="Heather Plum"></button>
@@ -267,10 +273,10 @@
                             <button type="button" class="accent-swatch" data-color="#70757d" style="background-color: #70757d;" title="Slate Charcoal"></button>
                         </div>
                         <div class="accent-custom-row">
-                            <div class="accent-preview" id="accentPreview" style="background-color: #a5b087;"></div>
-                            <input type="text" id="accentHexInput" class="accent-hex-input" value="#a5b087" maxlength="7" spellcheck="false" placeholder="#a5b087">
+                            <div class="accent-preview" id="accentPreview" style="background-color: #5b8273;"></div>
+                            <input type="text" id="accentHexInput" class="accent-hex-input" value="#5b8273" maxlength="7" spellcheck="false" placeholder="#5b8273">
                             <button type="button" id="btnPickColor" class="btn-pick-color" title="Open Custom Color Dialog">Custom...</button>
-                            <input type="hidden" id="accentColorPicker" value="#a5b087">
+                            <input type="hidden" id="accentColorPicker" value="#5b8273">
                         </div>
                     </div>
                     <div class="setting-group">
