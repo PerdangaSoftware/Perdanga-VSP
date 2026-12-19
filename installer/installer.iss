@@ -17,9 +17,9 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableDirPage=no
 UninstallDisplayIcon={app}\icons\GreenOrange.ico
-OutputDir=dist
+OutputDir=..\dist
 OutputBaseFilename=PerdangaVSP_Setup
-SetupIconFile=ui\ico\GreenOrange.ico
+SetupIconFile=..\ui\ico\GreenOrange.ico
 VersionInfoVersion=1.4.0.0
 VersionInfoTextVersion=1.4
 VersionInfoProductVersion=1.4.0.0
@@ -75,14 +75,14 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "associatefiles"; Description: "{cm:AssocTasks}"; GroupDescription: "{cm:AssocGroup}"
 
 [Files]
-Source: "build\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "build\mpv.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "build\AppCore.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "build\Ultralight.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "build\UltralightCore.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "build\WebCore.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "build\resources\*"; DestDir: "{app}\resources"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "build\icons\*.ico"; DestDir: "{app}\icons"; Flags: ignoreversion
+Source: "..\build\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build\mpv.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build\AppCore.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build\Ultralight.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build\UltralightCore.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build\WebCore.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build\resources\*"; DestDir: "{app}\resources"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\build\icons\*.ico"; DestDir: "{app}\icons"; Flags: ignoreversion
 
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\ui"

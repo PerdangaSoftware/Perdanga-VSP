@@ -18,7 +18,7 @@ set(SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/mpv_player.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/mpv_player.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/utils.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/resource.rc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/resource.rc"
 )
 
 link_directories(

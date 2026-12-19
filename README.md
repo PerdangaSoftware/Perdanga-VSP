@@ -85,7 +85,11 @@
 Perdanga VSP/
 ├── CMakeLists.txt          # Root CMake build configuration
 ├── build.bat               # Automated build & package script
-├── installer.iss           # Inno Setup installation script & registry associations
+│
+├── installer/              # Inno Setup Installer & Wizard Assets
+│   ├── installer.iss       # Installation script & Windows file associations
+│   ├── VspLogo*.bmp        # Installer header artwork (1x / 2x DPI)
+│   └── WizardImage*.bmp    # Installer sidebar artwork (1x / 2x DPI)
 │
 ├── scripts/                # Build & Packaging Utilities
 │   └── pack_ui.ps1         # Compiles ui/ assets into binary resources/ui.pak
@@ -94,7 +98,8 @@ Perdanga VSP/
 │   ├── main.cpp            # Win32 host, Ultralight WebCore glue, PakFileSystem, OLE drag & drop
 │   ├── mpv_player.h        # libmpv thread-safe wrapper interface
 │   ├── mpv_player.cpp      # libmpv engine setup, D3D11 options, IPC event pump, background thumbnailer
-│   └── utils.h             # Unicode converters, path resolution, playlist parser
+│   ├── utils.h             # Unicode converters, path resolution, playlist parser
+│   └── resource.rc         # Windows icon & version info resource script
 │
 ├── ui/                     # Web Frontend Source Files (Packed into ui.pak during build)
 │   ├── index.html          # Application layout and modals

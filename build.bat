@@ -48,7 +48,7 @@ if not defined ISCC_PATH if exist "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 if defined ISCC_PATH (
     if not exist "dist" mkdir "dist"
     echo [BUILD] Building installer with Inno Setup...
-    "!ISCC_PATH!" "installer.iss"
+    "!ISCC_PATH!" "installer\installer.iss"
     if !errorlevel! equ 0 (
         echo [SUCCESS] Installer successfully created in dist\PerdangaVSP_Setup.exe
     ) else (
