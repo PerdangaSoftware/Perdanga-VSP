@@ -2,7 +2,7 @@
 #define MyAppVersion "1.4"
 #define MyAppPublisher "Perdanga Software"
 #define MyAppURL "https://github.com/PerdangaSoftware/Perdanga-VSP"
-#define MyAppWebURL "https://perdanga-vsp.vercel.app/"
+#define MyAppWebURL "https://perdangasoftware.github.io/perdanga-vsp-landing/"
 #define MyAppExeName "PerdangaVSP.exe"
 
 [Setup]
