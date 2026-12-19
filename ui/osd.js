@@ -15,10 +15,9 @@
             c.addEventListener('mouseenter', () => { isControlsHovered = true; });
             c.addEventListener('mouseleave', () => {
                 isControlsHovered = false;
-                if (App.Elements && App.Elements.timelineTooltip) {
-                    App.Elements.timelineTooltip.style.display = 'none';
+                if (App.Timeline && typeof App.Timeline.hideTooltip === 'function') {
+                    App.Timeline.hideTooltip(false);
                 }
-                if (App.State) App.State.currentHoverSec = -1;
             });
         }
         const t = document.getElementById('customTitleBar');
@@ -115,8 +114,9 @@
         hideUI() {
             if (App.Elements.playerContainer) App.Elements.playerContainer.classList.add('hide-ui');
             document.body.classList.add('hide-cursor');
-            if (App.Elements.timelineTooltip) App.Elements.timelineTooltip.style.display = 'none';
-            if (App.State) App.State.currentHoverSec = -1;
+            if (App.Timeline && typeof App.Timeline.hideTooltip === 'function') {
+                App.Timeline.hideTooltip(true);
+            }
             if (window.electronAPI && typeof window.electronAPI.setCursorHidden === 'function') {
                 window.electronAPI.setCursorHidden(true);
             }

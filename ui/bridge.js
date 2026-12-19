@@ -10,7 +10,8 @@
         'fullscreen-state': [],
         'load-playlist': [],
         'mpv-event': [],
-        'thumbnail-ready': []
+        'thumbnail-ready': [],
+        'thumbnail-raw': []
     };
 
     let host = (window.chrome && window.chrome.webview) ? window.chrome.webview : null;
@@ -62,10 +63,29 @@
                 parsed = null;
             }
         }
-        dispatchPayload(parsed);
-        if (window.__nativeMessageListeners) {
+        if (window.__nativeMessageListeners && window.__nativeMessageListeners.length > 0) {
             window.__nativeMessageListeners.forEach(cb => cb({ data: parsed }));
+        } else {
+            dispatchPayload(parsed);
         }
+    };
+
+    window.__onThumbnailRaw = function (mediaGen, reqId, thumbId, actualTime, requestedTime, duration, width, height, displayAspect, isExact, isBackground) {
+        const frame = {
+            mediaGen,
+            reqId,
+            thumbId,
+            url: `file:///__thumb/${thumbId}.bmp`,
+            time: actualTime,
+            requestedTime,
+            duration,
+            width,
+            height,
+            displayAspect,
+            isExact,
+            isBackground
+        };
+        eventListeners['thumbnail-raw'].forEach(cb => cb(frame));
     };
 
     function postToHost(message) {
@@ -133,14 +153,17 @@
         loadFile: (path) => postToHost({ type: 'mpv-load', path }),
         command: (args) => postToHost({ type: 'mpv-command', args }),
         seek: (time, absolute, exact = true) => postToHost({ type: 'mpv-seek', time, absolute, exact }),
-        requestThumbnail: (time, exact = false, reqId = 0) => postToHost({ type: 'request-thumbnail', time, exact, reqId }),
+        requestThumbnail: (time, exact = false, reqId = 0, mediaGen = 0) => postToHost({ type: 'request-thumbnail', time, exact, reqId, mediaGen }),
+        requestPrefetchThumbnail: (time, mediaGen = 0) => postToHost({ type: 'request-thumbnail-prefetch', time, mediaGen }),
+        setThumbnailHoverActive: (active) => postToHost({ type: 'thumbnail-hover-state', active: !!active }),
         setProperty: (name, value) => postToHost({ type: 'mpv-set-property', name, value }),
         observeProperty: () => {},
         setRenderSize: () => {},
         requestFrame: () => {},
         onFrameData: () => {},
         onEvent: (cb) => eventListeners['mpv-event'].push(cb),
-        onThumbnailReady: (cb) => eventListeners['thumbnail-ready'].push(cb)
+        onThumbnailReady: (cb) => eventListeners['thumbnail-ready'].push(cb),
+        onThumbnailRaw: (cb) => eventListeners['thumbnail-raw'].push(cb)
     };
 
     function setupInteractions() {

@@ -1,5 +1,5 @@
 #define MyAppName "Perdanga VSP"
-#define MyAppVersion "1.3"
+#define MyAppVersion "1.4"
 #define MyAppPublisher "Perdanga Software"
 #define MyAppURL "https://github.com/PerdangaSoftware/Perdanga-VSP"
 #define MyAppWebURL "https://perdanga-vsp.vercel.app/"
@@ -20,10 +20,10 @@ UninstallDisplayIcon={app}\icons\GreenOrange.ico
 OutputDir=dist
 OutputBaseFilename=PerdangaVSP_Setup
 SetupIconFile=ui\ico\GreenOrange.ico
-VersionInfoVersion=1.3.0.0
-VersionInfoTextVersion=1.3
-VersionInfoProductVersion=1.3.0.0
-VersionInfoProductTextVersion=1.3
+VersionInfoVersion=1.4.0.0
+VersionInfoTextVersion=1.4
+VersionInfoProductVersion=1.4.0.0
+VersionInfoProductTextVersion=1.4
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} Setup
 VersionInfoCopyright=Copyright (C) 2026 {#MyAppPublisher}

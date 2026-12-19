@@ -55,6 +55,9 @@
             state.pendingSubPath = subPath;
             state.pendingAudioPath = audioPath;
 
+            if (App.Timeline && typeof App.Timeline.hideTooltip === 'function') {
+                App.Timeline.hideTooltip(true);
+            }
             App.Thumbnails.reset();
 
             if (state.playlist.length > 1) {
@@ -293,7 +296,7 @@
                             state.audioStreams = state.mpvTrackList.filter(t => t.type === 'audio');
                             state.subStreams = state.mpvTrackList.filter(t => t.type === 'sub');
 
-                            const videoTracks = state.mpvTrackList.filter(t => t.type === 'video');
+                            const videoTracks = state.mpvTrackList.filter(t => t.type === 'video' && !t.albumart && !t.image);
                             const wasAudioMode = state.isAudioMode;
                             state.isAudioMode = videoTracks.length === 0;
 
@@ -369,6 +372,14 @@
                     return;
                 }
 
+                if (data.type === 'media-gen') {
+                    if (typeof data.mediaGen === 'number' && data.mediaGen > 0) {
+                        state.mediaGen = data.mediaGen;
+                        App.Thumbnails.setMediaGen(data.mediaGen);
+                    }
+                    return;
+                }
+
                 if (data.type === 'end-file') {
                     if (data.reason === 0) {
                         if (!state.eofHandled) {
@@ -383,6 +394,10 @@
                 }
 
                 if (data.type === 'file-loaded') {
+                    if (typeof data.mediaGen === 'number' && data.mediaGen > 0) {
+                        state.mediaGen = data.mediaGen;
+                        App.Thumbnails.setMediaGen(data.mediaGen);
+                    }
                     el.playerContainer.classList.remove('loading-media');
                     el.emptyState.style.display = 'none';
 
@@ -413,8 +428,6 @@
                     if (state.isVideoPlayingIntent) {
                         window.mpvAPI.setProperty('pause', false);
                     }
-
-                    window.mpvAPI.requestThumbnail(0);
                 }
             });
         },

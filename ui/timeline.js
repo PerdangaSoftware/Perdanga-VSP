@@ -5,29 +5,54 @@
 
     let scrubThrottle = false;
     let hoverRafPending = false;
-    let tooltipSmoothX = -1;
-    let tooltipTargetX = -1;
+    let latestHoverClientX = -1;
+    let isPointerOverTimeline = false;
+    let tooltipSmoothLeft = -1;
+    let tooltipTargetLeft = -1;
     let tooltipRafId = null;
+    let tooltipLastAnimTs = 0;
+    let lastRawClientX = -1;
+    let cachedTooltipWidth = 218;
+    let lastTimeText = '';
+    let lastFrameText = '';
+    let lastChapterText = '';
 
-    function updateTooltipPosition() {
-        if (tooltipTargetX < 0) return;
-        if (tooltipSmoothX < 0) {
-            tooltipSmoothX = tooltipTargetX;
-        } else {
-            tooltipSmoothX += (tooltipTargetX - tooltipSmoothX) * 0.62;
-        }
+    function computeClampedLeft(clientX) {
+        const safePad = 12;
+        const w = cachedTooltipWidth > 0 ? cachedTooltipWidth : 218;
+        const rawLeft = clientX - (w * 0.5);
+        return Math.max(safePad, Math.min(window.innerWidth - w - safePad, rawLeft));
+    }
+
+    function applyTooltipTransform(leftPx) {
         const el = App.Elements;
         if (el && el.timelineTooltip) {
-            el.timelineTooltip.style.left = `${tooltipSmoothX.toFixed(1)}px`;
+            el.timelineTooltip.style.transform = `translate3d(${leftPx.toFixed(2)}px, 0, 0)`;
         }
-        if (Math.abs(tooltipTargetX - tooltipSmoothX) > 0.15) {
+    }
+
+    function updateTooltipPosition(now) {
+        if (tooltipTargetLeft < 0) {
+            tooltipRafId = null;
+            return;
+        }
+        if (tooltipSmoothLeft < 0) {
+            tooltipSmoothLeft = tooltipTargetLeft;
+        } else {
+            const dt = tooltipLastAnimTs > 0 ? Math.min(0.05, Math.max(0.001, (now - tooltipLastAnimTs) / 1000)) : 0.016;
+            const alpha = 1 - Math.exp(-24 * dt);
+            tooltipSmoothLeft += (tooltipTargetLeft - tooltipSmoothLeft) * alpha;
+        }
+        tooltipLastAnimTs = now;
+        applyTooltipTransform(tooltipSmoothLeft);
+
+        if (Math.abs(tooltipTargetLeft - tooltipSmoothLeft) > 0.08) {
             tooltipRafId = requestAnimationFrame(updateTooltipPosition);
         } else {
-            tooltipSmoothX = tooltipTargetX;
-            if (el && el.timelineTooltip) {
-                el.timelineTooltip.style.left = `${tooltipSmoothX.toFixed(1)}px`;
-            }
+            tooltipSmoothLeft = tooltipTargetLeft;
+            applyTooltipTransform(tooltipSmoothLeft);
             tooltipRafId = null;
+            tooltipLastAnimTs = 0;
         }
     }
 
@@ -65,7 +90,14 @@
 
                 if (state.isDraggingTimeline) {
                     const time = App.Timeline.getTimeFromMouseEvent(e);
-                    App.Timeline.performSeek(time, false);
+                    el.progressBar.value = time;
+                    state.lastProgressBarValue = time;
+                    App.Timeline.updateProgressBarFill(time);
+                    const newTimeStr = App.Utils.formatTime(time);
+                    if (newTimeStr !== state.lastTimeStr) {
+                        el.currentTimeEl.textContent = newTimeStr;
+                        state.lastTimeStr = newTimeStr;
+                    }
                     App.Timeline.handleHoverAt(e.clientX);
                 }
             }, { passive: true });
@@ -73,13 +105,10 @@
             window.addEventListener('mouseup', (e) => {
                 if (!state.isMouseDownOnTimeline) return;
 
-                let rawTime = App.Timeline.getTimeFromMouseEvent(e);
-                let time = rawTime;
-                if (state.lastDisplayedThumbTime >= 0 && Math.abs(rawTime - state.lastDisplayedThumbTime) < 3.0) {
-                    time = state.lastDisplayedThumbTime;
-                }
+                const time = App.Timeline.getTimeFromMouseEvent(e);
+                const wasDragging = state.isDraggingTimeline;
 
-                if (state.isDraggingTimeline) {
+                if (wasDragging) {
                     state.isDraggingTimeline = false;
                     el.progressWrapper.classList.remove('scrubbing');
                     App.Timeline.performSeek(time, true);
@@ -91,49 +120,79 @@
                 }
 
                 state.isMouseDownOnTimeline = false;
-            });
 
-            el.timelineTooltip.addEventListener('click', (e) => {
-                e.stopPropagation();
-                if (!state.isVideoLoaded) return;
-                const targetTime = state.lastDisplayedThumbTime >= 0 ? state.lastDisplayedThumbTime : state.currentHoverSec;
-                if (targetTime >= 0) {
-                    App.Timeline.performSeek(targetTime, true);
-                    if (state.isVideoPlayingIntent) {
-                        window.mpvAPI.setProperty('pause', false);
-                    }
+                if (!isPointerOverTimeline) {
+                    App.Timeline.hideTooltip(true);
                 }
             });
 
             el.progressWrapper.addEventListener('mouseenter', (e) => {
                 if (!state.isVideoLoaded || !state.mediaDuration) return;
+                isPointerOverTimeline = true;
                 App.Timeline.updateRect();
+                latestHoverClientX = e.clientX;
                 App.Timeline.handleHoverAt(e.clientX);
             });
 
             el.progressWrapper.addEventListener('mousemove', (e) => {
                 if (!state.isVideoLoaded || !state.mediaDuration) return;
+                isPointerOverTimeline = true;
+                latestHoverClientX = e.clientX;
                 if (hoverRafPending) return;
                 hoverRafPending = true;
-                const clientX = e.clientX;
 
                 requestAnimationFrame(() => {
                     hoverRafPending = false;
-                    App.Timeline.handleHoverAt(clientX);
+                    if (isPointerOverTimeline || state.isDraggingTimeline) {
+                        App.Timeline.handleHoverAt(latestHoverClientX);
+                    }
                 });
             }, { passive: true });
 
             el.progressWrapper.addEventListener('mouseleave', () => {
-                el.timelineTooltip.style.display = 'none';
-                state.currentHoverSec = -1;
-                tooltipTargetX = -1;
-                tooltipSmoothX = -1;
-                if (tooltipRafId) {
-                    cancelAnimationFrame(tooltipRafId);
-                    tooltipRafId = null;
+                isPointerOverTimeline = false;
+                if (!state.isDraggingTimeline) {
+                    App.Timeline.hideTooltip(false);
                 }
-                App.Thumbnails.onMouseLeave();
             });
+        },
+
+        hideTooltip(force = false) {
+            const el = App.Elements;
+            const state = App.State;
+            if (!force && state.isDraggingTimeline) return;
+            if (el && el.timelineTooltip) {
+                el.timelineTooltip.classList.remove('visible');
+            }
+            state.currentHoverSec = -1;
+            tooltipTargetLeft = -1;
+            tooltipSmoothLeft = -1;
+            tooltipLastAnimTs = 0;
+            lastRawClientX = -1;
+            if (tooltipRafId) {
+                cancelAnimationFrame(tooltipRafId);
+                tooltipRafId = null;
+            }
+            if (App.Thumbnails && typeof App.Thumbnails.onMouseLeave === 'function') {
+                App.Thumbnails.onMouseLeave();
+            }
+        },
+
+        refreshTooltipClamping() {
+            const el = App.Elements;
+            if (!el || !el.timelineTooltip || !el.timelineTooltip.classList.contains('visible')) return;
+            const measured = el.timelineTooltip.offsetWidth;
+            if (measured > 0) {
+                cachedTooltipWidth = measured;
+            }
+            if (lastRawClientX >= 0) {
+                const clampedLeft = computeClampedLeft(lastRawClientX);
+                tooltipTargetLeft = clampedLeft;
+                if (tooltipSmoothLeft < 0 || !tooltipRafId) {
+                    tooltipSmoothLeft = clampedLeft;
+                    applyTooltipTransform(clampedLeft);
+                }
+            }
         },
 
         handleHoverAt(clientX) {
@@ -143,8 +202,9 @@
             const sec = App.Timeline.getTimeFromMouseEvent({ clientX });
             if (isNaN(sec)) return;
             state.currentHoverSec = sec;
+            lastRawClientX = clientX;
 
-            let hoverChapterName = '';
+            let hoverChapterTitle = '';
             if (state.chaptersEnabled && state.mediaChapters.length > 0) {
                 let hoverIdx = -1;
                 for (let i = state.mediaChapters.length - 1; i >= 0; i--) {
@@ -154,37 +214,63 @@
                     }
                 }
                 if (hoverIdx !== -1) {
-                    const title = App.Playlist.getChapterTitle(state.mediaChapters[hoverIdx], hoverIdx);
-                    hoverChapterName = `<div class="thumb-chapter-badge">${App.Utils.escapeHTML(title)}</div>`;
+                    hoverChapterTitle = App.Playlist.getChapterTitle(state.mediaChapters[hoverIdx], hoverIdx);
                 }
             }
 
             const frameNumber = state.currentFps > 0 ? Math.round(sec * state.currentFps) : 0;
             const detailedTime = App.Utils.formatDetailedTime(sec);
-            const newHTML = `<div class="thumb-meta-row"><span class="thumb-time">${detailedTime}</span><span class="thumb-sep">•</span><span class="thumb-frame">Frame ${frameNumber}</span></div>${hoverChapterName}`;
-            if (state.lastTooltipHTML !== newHTML) {
-                el.thumbText.innerHTML = newHTML;
-                state.lastTooltipHTML = newHTML;
+            const frameStr = `Frame ${frameNumber}`;
+
+            if (el.thumbTimeEl && lastTimeText !== detailedTime) {
+                el.thumbTimeEl.textContent = detailedTime;
+                lastTimeText = detailedTime;
+            }
+            if (el.thumbFrameEl && lastFrameText !== frameStr) {
+                el.thumbFrameEl.textContent = frameStr;
+                lastFrameText = frameStr;
+            }
+            let chapterChanged = false;
+            if (el.thumbChapterEl && lastChapterText !== hoverChapterTitle) {
+                lastChapterText = hoverChapterTitle;
+                if (hoverChapterTitle) {
+                    el.thumbChapterEl.textContent = hoverChapterTitle;
+                    el.thumbChapterEl.style.display = 'block';
+                } else {
+                    el.thumbChapterEl.textContent = '';
+                    el.thumbChapterEl.style.display = 'none';
+                }
+                chapterChanged = true;
             }
 
-            el.timelineTooltip.style.display = 'flex';
-            const safeHalfWidth = 105;
-            const safePad = 12;
-            const clampedX = Math.max(safeHalfWidth + safePad, Math.min(window.innerWidth - safeHalfWidth - safePad, clientX));
-            tooltipTargetX = clampedX;
-            if (tooltipSmoothX < 0) {
-                tooltipSmoothX = clampedX;
-                el.timelineTooltip.style.left = `${clampedX}px`;
-            } else if (!tooltipRafId) {
-                tooltipRafId = requestAnimationFrame(updateTooltipPosition);
+            const wasVisible = el.timelineTooltip.classList.contains('visible');
+            if (!wasVisible) {
+                el.timelineTooltip.classList.add('visible');
             }
 
             if (state.isAudioMode) {
                 el.thumbContainer.classList.remove('has-frame');
-                return;
+                el.thumbContainer.classList.remove('loading-frame');
+            } else {
+                App.Thumbnails.request(sec);
             }
 
-            App.Thumbnails.request(sec);
+            if (!wasVisible || chapterChanged) {
+                const measured = el.timelineTooltip.offsetWidth;
+                if (measured > 0) {
+                    cachedTooltipWidth = measured;
+                }
+            }
+
+            const clampedLeft = computeClampedLeft(clientX);
+            tooltipTargetLeft = clampedLeft;
+            if (tooltipSmoothLeft < 0 || !wasVisible) {
+                tooltipSmoothLeft = clampedLeft;
+                applyTooltipTransform(clampedLeft);
+            } else if (!tooltipRafId) {
+                tooltipLastAnimTs = performance.now();
+                tooltipRafId = requestAnimationFrame(updateTooltipPosition);
+            }
         },
 
         updateRect() {
@@ -192,6 +278,7 @@
             if (el.progressWrapper) {
                 App.State.cachedProgressRect = el.progressWrapper.getBoundingClientRect();
             }
+            App.Timeline.refreshTooltipClamping();
         },
 
         updateProgressBarFill(val) {

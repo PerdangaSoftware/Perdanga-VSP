@@ -55,6 +55,9 @@
         thumbContainer: document.getElementById('thumbContainer'),
         thumbCanvas: document.getElementById('thumbCanvas'),
         thumbText: document.getElementById('thumbText'),
+        thumbTimeEl: document.getElementById('thumbTimeVal'),
+        thumbFrameEl: document.getElementById('thumbFrameVal'),
+        thumbChapterEl: document.getElementById('thumbChapterBadge'),
 
         mpvVolumeOsd: document.getElementById('mpvVolumeOsd'),
         vspVolIcon: document.getElementById('vspVolIcon'),
@@ -175,15 +178,9 @@
         currentVolume: 1.0,
         lastVolume: 1.0,
 
-        isNativeVideoThumbSupported: false,
-        lastThumbVideoSrc: '',
-        pendingThumbVideoSeek: null,
-        thumbCache: new Map(),
-        THUMB_CACHE_LIMIT: 500,
-        lastThumbRequestTime: 0,
-        lastRequestedSec: -1,
         lastDisplayedThumbTime: -1,
         currentHoverSec: -1,
+        mediaGen: 0,
 
         cachedProgressRect: null
     };

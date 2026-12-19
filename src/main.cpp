@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <unordered_map>
+#include <deque>
 #include <string>
 #include <vector>
 #include <memory>
@@ -237,6 +238,104 @@ static void PostWebMessage(const std::string& jsonMsg) {
             }
         });
     }
+}
+
+static std::mutex g_thumbStoreMutex;
+static std::unordered_map<uint64_t, RefPtr<ultralight::Buffer>> g_thumbStore;
+static std::deque<uint64_t> g_thumbOrder;
+static std::atomic<uint64_t> g_nextThumbId{ 0 };
+
+static bool ParseVirtualThumbId(const std::string& p, uint64_t& outId) {
+    if (p.size() <= 12) return false;
+    if (p.compare(0, 8, "__thumb/") != 0) return false;
+    if (p.compare(p.size() - 4, 4, ".bmp") != 0) return false;
+    uint64_t val = 0;
+    for (size_t i = 8; i < p.size() - 4; ++i) {
+        char c = p[i];
+        if (c < '0' || c > '9') return false;
+        val = val * 10 + static_cast<uint64_t>(c - '0');
+    }
+    if (val == 0) return false;
+    outId = val;
+    return true;
+}
+
+static void StoreVirtualThumbnail(uint64_t id, std::vector<uint8_t>&& bmpData) {
+    auto* vec = new std::vector<uint8_t>(std::move(bmpData));
+    RefPtr<ultralight::Buffer> buf = ultralight::Buffer::Create(
+        vec->data(),
+        vec->size(),
+        vec,
+        [](void* ud, void*) {
+            delete static_cast<std::vector<uint8_t>*>(ud);
+        });
+    std::lock_guard<std::mutex> lock(g_thumbStoreMutex);
+    g_thumbStore[id] = buf;
+    g_thumbOrder.push_back(id);
+    while (g_thumbOrder.size() > 64) {
+        uint64_t oldId = g_thumbOrder.front();
+        g_thumbOrder.pop_front();
+        g_thumbStore.erase(oldId);
+    }
+}
+
+static bool HasVirtualThumbnail(uint64_t id) {
+    std::lock_guard<std::mutex> lock(g_thumbStoreMutex);
+    return g_thumbStore.find(id) != g_thumbStore.end();
+}
+
+static RefPtr<ultralight::Buffer> GetVirtualThumbnail(uint64_t id) {
+    std::lock_guard<std::mutex> lock(g_thumbStoreMutex);
+    auto it = g_thumbStore.find(id);
+    return it != g_thumbStore.end() ? it->second : nullptr;
+}
+
+static void PostThumbnailFrame(ThumbnailFrame&& frame) {
+    if (!g_app || frame.bmp.empty() || frame.width <= 0 || frame.height <= 0) return;
+    uint64_t thumbId = g_nextThumbId.fetch_add(1, std::memory_order_relaxed) + 1;
+    StoreVirtualThumbnail(thumbId, std::move(frame.bmp));
+
+    uint64_t mediaGen = frame.mediaGen;
+    uint64_t reqId = frame.reqId;
+    double actualTime = frame.actualTime;
+    double requestedTime = frame.requestedTime;
+    double duration = frame.duration;
+    int width = frame.width;
+    int height = frame.height;
+    double displayAspect = frame.displayAspect;
+    bool isExact = frame.isExact;
+    bool isBackground = frame.isBackground;
+
+    g_app->PostTask([mediaGen, reqId, thumbId, actualTime, requestedTime, duration, width, height, displayAspect, isExact, isBackground]() {
+        if (!g_panel || !g_panel->view()) return;
+        if (mediaGen != g_player.GetMediaGen()) return;
+
+        js::Context ctx(g_panel->view().get());
+        if (!ctx) return;
+
+        js::Value fn = ctx["__onThumbnailRaw"];
+        if (!fn.IsFunction()) return;
+
+        auto callRes = fn(
+            static_cast<double>(mediaGen),
+            static_cast<double>(reqId),
+            static_cast<double>(thumbId),
+            actualTime,
+            requestedTime,
+            duration,
+            width,
+            height,
+            displayAspect,
+            isExact,
+            isBackground);
+        if (!callRes) {
+            FILE* f = fopen("ultralight.log", "a");
+            if (f) {
+                fprintf(f, "[Thumb Bridge Error] %s\n", callRes.error().message().c_str());
+                fclose(f);
+            }
+        }
+    });
 }
 
 static void DispatchInitialFile(const std::wstring& path) {
@@ -567,8 +666,26 @@ static void HandleWebMessage(const std::string& rawJson) {
             if (FindJsonNumber(rawJson, "reqId", reqIdNum)) {
                 reqId = static_cast<uint64_t>(reqIdNum);
             }
-            g_player.RequestThumbnail(time, exact, reqId);
+            double mediaGenNum = 0.0;
+            uint64_t mediaGen = 0;
+            if (FindJsonNumber(rawJson, "mediaGen", mediaGenNum)) {
+                mediaGen = static_cast<uint64_t>(mediaGenNum);
+            }
+            g_player.RequestThumbnail(time, exact, reqId, mediaGen);
         }
+    } else if (type == "request-thumbnail-prefetch") {
+        double time = 0.0;
+        if (FindJsonNumber(rawJson, "time", time)) {
+            double mediaGenNum = 0.0;
+            uint64_t mediaGen = 0;
+            if (FindJsonNumber(rawJson, "mediaGen", mediaGenNum)) {
+                mediaGen = static_cast<uint64_t>(mediaGenNum);
+            }
+            g_player.RequestPrefetchThumbnail(time, mediaGen);
+        }
+    } else if (type == "thumbnail-hover-state") {
+        bool active = (rawJson.find("\"active\":true") != std::string::npos);
+        g_player.SetThumbnailHoverActive(active);
     } else if (type == "mpv-set-property") {
         std::string name = ExtractJsonStringField(rawJson, "name");
         if (!name.empty()) {
@@ -844,12 +961,20 @@ public:
 
     bool FileExists(const ultralight::String& file_path) override {
         std::string p = Normalize(file_path.utf8().data());
+        uint64_t thumbId = 0;
+        if (ParseVirtualThumbId(p, thumbId)) {
+            return HasVirtualThumbnail(thumbId);
+        }
         if (m_entries.count(p)) return true;
         return m_fallback ? m_fallback->FileExists(file_path) : false;
     }
 
     ultralight::String GetFileMimeType(const ultralight::String& file_path) override {
         std::string p = Normalize(file_path.utf8().data());
+        uint64_t thumbId = 0;
+        if (ParseVirtualThumbId(p, thumbId)) {
+            return "image/bmp";
+        }
         if (m_entries.count(p)) {
             size_t dot = p.find_last_of('.');
             if (dot != std::string::npos) {
@@ -858,6 +983,7 @@ public:
                 if (ext == ".js") return "application/javascript";
                 if (ext == ".css") return "text/css";
                 if (ext == ".png") return "image/png";
+                if (ext == ".bmp") return "image/bmp";
                 if (ext == ".ico") return "image/x-icon";
                 if (ext == ".svg") return "image/svg+xml";
                 if (ext == ".json") return "application/json";
@@ -879,6 +1005,10 @@ public:
 
     ultralight::RefPtr<ultralight::Buffer> OpenFile(const ultralight::String& file_path) override {
         std::string p = Normalize(file_path.utf8().data());
+        uint64_t thumbId = 0;
+        if (ParseVirtualThumbId(p, thumbId)) {
+            return GetVirtualThumbnail(thumbId);
+        }
         auto it = m_entries.find(p);
         if (it != m_entries.end() && it->second.offset + it->second.size <= m_data.size()) {
             return ultralight::Buffer::CreateFromCopy(m_data.data() + it->second.offset, it->second.size);
@@ -987,7 +1117,7 @@ public:
             g_panel->view()->set_load_listener(this);
         }
 
-        g_api["version"] = "1.3.0";
+        g_api["version"] = "1.4.0";
         g_api.Bind("postMessage", [](std::string msg) {
             HandleWebMessage(msg);
         }, js::Param("message"));
@@ -1123,11 +1253,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int) {
     RegisterDragDrop(g_hVideoWnd, &g_dropTarget);
 
     g_player.SetEventCallback([](const std::string& ev) {
-        if (ev.find("\"type\":\"thumbnail-ready\"") != std::string::npos) {
-            PostWebMessage(ev);
-        } else {
-            PostWebMessage("{\"type\":\"mpv-event\",\"data\":" + ev + "}");
-        }
+        PostWebMessage("{\"type\":\"mpv-event\",\"data\":" + ev + "}");
+    });
+
+    g_player.SetThumbnailCallback([](ThumbnailFrame&& frame) {
+        PostThumbnailFrame(std::move(frame));
     });
 
     g_player.Initialize(g_hVideoWnd);

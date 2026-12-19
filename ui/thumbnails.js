@@ -5,188 +5,281 @@
 
     const storyboardCache = new Map();
     const exactCache = new Map();
-    const MAX_CACHE_ENTRIES = 250;
+    const attemptedSlots = new Set();
 
-    const DISPATCH_INTERVAL_MS = 60;
-    const MIN_RENDER_GAP_MS = 220;
-    const SETTLE_DEBOUNCE_MS = 160;
+    const MAX_CACHE_BYTES = 56 * 1024 * 1024;
+    const MAX_STORYBOARD_SLOTS = 130;
+    const MAX_EXACT_ENTRIES = 160;
 
+    const DISPATCH_INTERVAL_MS = 42;
+    const SETTLE_DEBOUNCE_MS = 180;
+    const EXACT_TOLERANCE_SEC = 0.14;
+    const SETTLE_REFINE_THRESHOLD_SEC = 0.25;
+    const IN_FLIGHT_DEDUPE_MS = 450;
+
+    let totalCacheBytes = 0;
+    let currentMediaGen = 0;
     let latestReqId = 0;
-    let activeSlotIndex = -1;
-    let lastSlotIndex = -1;
-    let currentDisplayedSlot = -1;
+    let isHoverActive = false;
+
     let currentDisplayedTime = -1;
+    let lastDrawnImg = null;
+    let pendingPaintEntry = null;
+    let paintRafId = null;
+
+    let inFlightSlot = -1;
+    let inFlightTimestamp = 0;
+    let inFlightPrefetchSlot = -1;
+    let inFlightPrefetchTs = 0;
 
     let settleTimeout = null;
     let prefetchTimeout = null;
     let throttleTimer = null;
-    let renderPacingTimeout = null;
 
     let lastDispatchTimestamp = 0;
     let pendingTargetTime = -1;
     let pendingTargetSlot = -1;
-
-    let lastRenderTimestamp = 0;
-    let pendingRenderFrame = null;
 
     let lastClientX = -1;
     let lastVelocityTime = 0;
     let currentVelocity = 0;
     let scrubDirection = 1;
     let currentAspect = 0;
+    let lastFullscreenState = false;
+    let canvasCtx = null;
 
     function getSlotStep(duration) {
-        if (!duration || duration <= 0) return 2.0;
-        return Math.max(2.0, duration / 70);
+        if (!duration || duration <= 0) return 1.0;
+        return Math.max(1.0, duration / 120);
     }
 
     function getTotalSlots(duration) {
-        if (!duration || duration <= 0) return 70;
+        if (!duration || duration <= 0) return 120;
         const step = getSlotStep(duration);
-        return Math.max(10, Math.ceil(duration / step));
+        return Math.max(10, Math.min(120, Math.ceil(duration / step)));
     }
 
     function getSlotForTime(time, duration) {
         if (!duration || duration <= 0) return 0;
-        const step = getSlotStep(duration);
         const total = getTotalSlots(duration);
-        return Math.min(total - 1, Math.max(0, Math.floor(time / step)));
+        const ratio = Math.max(0, Math.min(0.999999, time / duration));
+        return Math.floor(ratio * total);
     }
 
     function getTimeForSlot(slot, duration) {
-        const step = getSlotStep(duration);
-        return Math.min(duration, (slot + 0.5) * step);
+        const total = getTotalSlots(duration);
+        const step = duration / total;
+        const maxSeek = Math.max(0, duration - 0.15);
+        return Math.min(maxSeek, Math.max(0, (slot + 0.5) * step));
     }
 
-    function findNearestCachedSlot(targetSlot, maxDeltaSlots) {
-        if (storyboardCache.has(targetSlot)) return targetSlot;
-        for (let d = 1; d <= maxDeltaSlots; d++) {
-            const primary = targetSlot - (d * scrubDirection);
-            if (primary >= 0 && storyboardCache.has(primary)) return primary;
-            const secondary = targetSlot + (d * scrubDirection);
-            if (secondary >= 0 && storyboardCache.has(secondary)) return secondary;
-        }
-        return -1;
-    }
-
-    function trimCache(map) {
-        if (map.size > MAX_CACHE_ENTRIES) {
-            const firstKey = map.keys().next().value;
-            map.delete(firstKey);
-        }
-    }
-
-    function drawImageDirect(incomingImg, frameTime, isExact, slotIndex) {
+    function getCanvasContext() {
         const el = App.Elements;
-        const state = App.State;
-        if (!el.thumbCanvas) return;
-        const canvas = el.thumbCanvas;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-
-        state.lastDisplayedThumbTime = frameTime;
-        currentDisplayedSlot = slotIndex !== undefined ? slotIndex : -1;
-        currentDisplayedTime = frameTime;
-
-        const iw = incomingImg.naturalWidth || 320;
-        const ih = incomingImg.naturalHeight || 180;
-
-        if (canvas.width !== iw || canvas.height !== ih) {
-            canvas.width = iw;
-            canvas.height = ih;
+        if (!el || !el.thumbCanvas) return null;
+        if (!canvasCtx) {
+            canvasCtx = el.thumbCanvas.getContext('2d');
         }
-
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
-        ctx.drawImage(incomingImg, 0, 0, iw, ih);
-
-        if (el.thumbContainer) el.thumbContainer.classList.add('has-frame');
+        return canvasCtx;
     }
 
-    function updateAspectRatio(incomingImg) {
+    function touchLru(map, key, entry) {
+        map.delete(key);
+        map.set(key, entry);
+    }
+
+    function deleteFromMap(map, key) {
+        const existing = map.get(key);
+        if (existing) {
+            totalCacheBytes = Math.max(0, totalCacheBytes - existing.bytes);
+            map.delete(key);
+        }
+    }
+
+    function storeInMap(map, key, entry, maxEntries) {
+        deleteFromMap(map, key);
+        map.set(key, entry);
+        totalCacheBytes += entry.bytes;
+        while (map.size > maxEntries) {
+            const oldestKey = map.keys().next().value;
+            deleteFromMap(map, oldestKey);
+        }
+        enforceByteBudget();
+    }
+
+    function enforceByteBudget() {
+        while (totalCacheBytes > MAX_CACHE_BYTES) {
+            if (exactCache.size > 0) {
+                const oldestKey = exactCache.keys().next().value;
+                deleteFromMap(exactCache, oldestKey);
+            } else if (storyboardCache.size > 20) {
+                const oldestKey = storyboardCache.keys().next().value;
+                deleteFromMap(storyboardCache, oldestKey);
+            } else {
+                break;
+            }
+        }
+    }
+
+    function findBestCachedFrame(hoverTime, duration) {
+        const exactKey = Math.round(hoverTime * 10);
+        for (let offset = 0; offset <= 1; offset++) {
+            const keys = offset === 0 ? [exactKey] : [exactKey - 1, exactKey + 1];
+            for (const k of keys) {
+                const hit = exactCache.get(k);
+                if (hit && Math.abs(hit.time - hoverTime) <= EXACT_TOLERANCE_SEC) {
+                    touchLru(exactCache, k, hit);
+                    return { entry: hit, match: 'exact' };
+                }
+            }
+        }
+
+        const slotStep = duration / getTotalSlots(duration);
+        const hoverSlot = getSlotForTime(hoverTime, duration);
+        const slotHit = storyboardCache.get(hoverSlot);
+        if (slotHit && Math.abs(slotHit.time - hoverTime) <= Math.max(slotStep * 1.15, 0.4)) {
+            touchLru(storyboardCache, hoverSlot, slotHit);
+            return { entry: slotHit, match: Math.abs(slotHit.time - hoverTime) <= EXACT_TOLERANCE_SEC ? 'exact' : 'slot' };
+        }
+
+        let bestEntry = null;
+        let bestDelta = Infinity;
+
+        for (const entry of storyboardCache.values()) {
+            const d = Math.abs(entry.time - hoverTime);
+            if (d < bestDelta) {
+                bestDelta = d;
+                bestEntry = entry;
+            }
+        }
+
+        for (const entry of exactCache.values()) {
+            const d = Math.abs(entry.time - hoverTime);
+            if (d < bestDelta) {
+                bestDelta = d;
+                bestEntry = entry;
+            }
+        }
+
+        if (!bestEntry) return null;
+        if (bestDelta <= EXACT_TOLERANCE_SEC) {
+            return { entry: bestEntry, match: 'exact' };
+        }
+        if (bestDelta <= Math.max(slotStep * 0.85, 0.35)) {
+            return { entry: bestEntry, match: 'slot' };
+        }
+        return { entry: bestEntry, match: 'fallback' };
+    }
+
+    function updateAspectRatio(dar, width, height) {
         const el = App.Elements;
-        if (!el.thumbContainer || !incomingImg.naturalWidth || !incomingImg.naturalHeight) return;
+        if (!el || !el.thumbContainer) return;
 
-        const iw = incomingImg.naturalWidth;
-        const ih = incomingImg.naturalHeight;
-        const aspect = iw / ih;
+        const aspect = (dar && Number.isFinite(dar) && dar > 0.05 && dar < 10) ? dar : (width / Math.max(1, height));
+        if (!Number.isFinite(aspect) || aspect <= 0) return;
 
-        if (Math.abs(aspect - currentAspect) > 0.02) {
+        const isFullscreen = document.body.classList.contains('fullscreen');
+        if (Math.abs(aspect - currentAspect) > 0.02 || isFullscreen !== lastFullscreenState) {
             currentAspect = aspect;
+            lastFullscreenState = isFullscreen;
             let targetW, targetH;
 
             if (aspect >= 1.6) {
-                targetW = 200;
-                targetH = Math.max(76, Math.min(125, Math.round(targetW / aspect)));
+                targetW = isFullscreen ? 248 : 224;
+                targetH = Math.max(82, Math.min(isFullscreen ? 148 : 134, Math.round(targetW / aspect)));
             } else if (aspect >= 1.0) {
-                targetH = 120;
-                targetW = Math.max(120, Math.min(200, Math.round(targetH * aspect)));
+                targetH = isFullscreen ? 142 : 128;
+                targetW = Math.max(128, Math.min(isFullscreen ? 248 : 224, Math.round(targetH * aspect)));
             } else {
-                targetH = 135;
-                targetW = Math.max(80, Math.min(160, Math.round(targetH * aspect)));
+                targetH = isFullscreen ? 162 : 146;
+                targetW = Math.max(84, Math.min(180, Math.round(targetH * aspect)));
             }
 
             el.thumbContainer.style.width = `${targetW}px`;
             el.thumbContainer.style.height = `${targetH}px`;
+
+            if (App.Timeline && typeof App.Timeline.refreshTooltipClamping === 'function') {
+                App.Timeline.refreshTooltipClamping();
+            }
         }
     }
 
-    function renderFrameToCanvas(frameSource, frameTime, isExact, slotIndex) {
+    function flushCanvasPaint() {
+        paintRafId = null;
+        const entry = pendingPaintEntry;
+        pendingPaintEntry = null;
+        if (!entry) return;
+        commitDrawFrame(entry);
+    }
+
+    function commitDrawFrame(entry) {
         const el = App.Elements;
-        if (!el.thumbContainer || !el.thumbCanvas || !frameSource) return;
+        const state = App.State;
+        if (!el || !el.thumbCanvas || !entry || !entry.img) return;
+        if (!entry.img.complete || !entry.img.naturalWidth) return;
 
-        if (slotIndex !== undefined && slotIndex === currentDisplayedSlot && Math.abs(currentDisplayedTime - frameTime) < 0.05 && !isExact) {
-            return;
-        }
+        const ctx = getCanvasContext();
+        if (!ctx) return;
 
-        const now = performance.now();
-        const elapsed = now - lastRenderTimestamp;
+        const iw = entry.img.naturalWidth || entry.width || 320;
+        const ih = entry.img.naturalHeight || entry.height || 180;
 
-        if (!isExact && elapsed < MIN_RENDER_GAP_MS) {
-            pendingRenderFrame = { frameSource, frameTime, isExact, slotIndex };
-            if (!renderPacingTimeout) {
-                renderPacingTimeout = setTimeout(() => {
-                    renderPacingTimeout = null;
-                    if (pendingRenderFrame) {
-                        const target = pendingRenderFrame;
-                        pendingRenderFrame = null;
-                        renderFrameToCanvas(target.frameSource, target.frameTime, target.isExact, target.slotIndex);
-                    }
-                }, MIN_RENDER_GAP_MS - elapsed);
+        updateAspectRatio(entry.dar, iw, ih);
+
+        if (lastDrawnImg !== entry.img) {
+            const canvas = el.thumbCanvas;
+            if (canvas.width !== iw || canvas.height !== ih) {
+                canvas.width = iw;
+                canvas.height = ih;
             }
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(entry.img, 0, 0, iw, ih);
+            lastDrawnImg = entry.img;
+        }
+
+        currentDisplayedTime = entry.time;
+        state.lastDisplayedThumbTime = entry.time;
+
+        if (el.thumbContainer) {
+            el.thumbContainer.classList.add('has-frame');
+            el.thumbContainer.classList.remove('loading-frame');
+        }
+    }
+
+    function drawFrame(entry, sync = false) {
+        if (!entry || !entry.img) return;
+        if (sync) {
+            if (paintRafId) {
+                cancelAnimationFrame(paintRafId);
+                paintRafId = null;
+            }
+            pendingPaintEntry = null;
+            commitDrawFrame(entry);
             return;
         }
-
-        if (renderPacingTimeout) {
-            clearTimeout(renderPacingTimeout);
-            renderPacingTimeout = null;
+        pendingPaintEntry = entry;
+        if (!paintRafId) {
+            paintRafId = requestAnimationFrame(flushCanvasPaint);
         }
-        pendingRenderFrame = null;
-        lastRenderTimestamp = now;
-
-        if (frameSource instanceof HTMLImageElement && frameSource.complete && frameSource.naturalWidth > 0) {
-            updateAspectRatio(frameSource);
-            drawImageDirect(frameSource, frameTime, isExact, slotIndex);
-            return;
-        }
-
-        const incomingImg = new Image();
-        incomingImg.onload = () => {
-            updateAspectRatio(incomingImg);
-            drawImageDirect(incomingImg, frameTime, isExact, slotIndex);
-        };
-        incomingImg.src = typeof frameSource === 'string' ? frameSource : (frameSource.src || '');
     }
 
     function dispatchThumbnailRequest(time, exact, slotIndex) {
         latestReqId++;
-        window.mpvAPI.requestThumbnail(time, exact, latestReqId);
+        if (!exact && slotIndex !== undefined && slotIndex >= 0) {
+            inFlightSlot = slotIndex;
+            inFlightTimestamp = performance.now();
+        }
+        window.mpvAPI.requestThumbnail(time, exact, latestReqId, currentMediaGen);
     }
 
     function scheduleDispatch(time, slotIndex) {
+        const now = performance.now();
+        if (slotIndex === inFlightSlot && (now - inFlightTimestamp) < IN_FLIGHT_DEDUPE_MS) {
+            return;
+        }
+
         pendingTargetTime = time;
         pendingTargetSlot = slotIndex;
-        const now = performance.now();
         const elapsed = now - lastDispatchTimestamp;
 
         if (elapsed >= DISPATCH_INTERVAL_MS) {
@@ -199,29 +292,79 @@
         } else if (!throttleTimer) {
             throttleTimer = setTimeout(() => {
                 throttleTimer = null;
-                lastDispatchTimestamp = performance.now();
-                if (pendingTargetTime >= 0) {
-                    dispatchThumbnailRequest(pendingTargetTime, false, pendingTargetSlot);
+                const ts = performance.now();
+                lastDispatchTimestamp = ts;
+                if (pendingTargetTime >= 0 && isHoverActive) {
+                    if (pendingTargetSlot !== inFlightSlot || (ts - inFlightTimestamp) >= IN_FLIGHT_DEDUPE_MS) {
+                        dispatchThumbnailRequest(pendingTargetTime, false, pendingTargetSlot);
+                    }
                 }
             }, DISPATCH_INTERVAL_MS - elapsed);
+        }
+    }
+
+    function scheduleSettleExact(duration) {
+        clearTimeout(settleTimeout);
+        settleTimeout = setTimeout(() => {
+            const state = App.State;
+            if (!isHoverActive || state.currentHoverSec < 0 || state.isAudioMode) return;
+            if (currentVelocity > 55) {
+                scheduleSettleExact(duration);
+                return;
+            }
+            const target = state.currentHoverSec;
+            if (currentDisplayedTime >= 0 && Math.abs(currentDisplayedTime - target) <= SETTLE_REFINE_THRESHOLD_SEC) {
+                return;
+            }
+            const exactKey = Math.round(target * 10);
+            const hit = exactCache.get(exactKey);
+            if (hit && Math.abs(hit.time - target) <= EXACT_TOLERANCE_SEC) {
+                drawFrame(hit, false);
+                return;
+            }
+            if (duration > 0) {
+                dispatchThumbnailRequest(target, true, -1);
+            }
+        }, SETTLE_DEBOUNCE_MS);
+    }
+
+    function triggerNextPrefetch(baseSlot, duration) {
+        if (!isHoverActive || duration <= 0) return;
+        const now = performance.now();
+        if (inFlightPrefetchSlot >= 0 && (now - inFlightPrefetchTs) < 500) return;
+
+        const total = getTotalSlots(duration);
+        const dir = scrubDirection;
+        const steps = [dir, dir * 2, dir * 3, -dir];
+        for (const step of steps) {
+            const targetSlot = baseSlot + step;
+            if (targetSlot >= 0 && targetSlot < total &&
+                targetSlot !== inFlightSlot &&
+                !storyboardCache.has(targetSlot) &&
+                !attemptedSlots.has(targetSlot)) {
+                inFlightPrefetchSlot = targetSlot;
+                inFlightPrefetchTs = now;
+                const time = getTimeForSlot(targetSlot, duration);
+                window.mpvAPI.requestPrefetchThumbnail(time, currentMediaGen);
+                break;
+            }
         }
     }
 
     function schedulePrefetch(slotIndex, duration) {
         clearTimeout(prefetchTimeout);
         prefetchTimeout = setTimeout(() => {
-            const total = getTotalSlots(duration);
-            const dir = scrubDirection;
-            const steps = [dir, dir * 2, -dir];
-            for (let step of steps) {
-                const targetSlot = slotIndex + step;
-                if (targetSlot >= 0 && targetSlot < total && !storyboardCache.has(targetSlot)) {
-                    const time = getTimeForSlot(targetSlot, duration);
-                    dispatchThumbnailRequest(time, false, targetSlot);
-                    break;
-                }
+            triggerNextPrefetch(slotIndex, duration);
+        }, 30);
+    }
+
+    function setHoverActive(active) {
+        if (isHoverActive !== active) {
+            isHoverActive = active;
+            if (window.mpvAPI && typeof window.mpvAPI.setThumbnailHoverActive === 'function') {
+                window.mpvAPI.setThumbnailHoverActive(active);
             }
-        }, 80);
+        }
     }
 
     App.Thumbnails = {
@@ -229,53 +372,129 @@
             const el = App.Elements;
             const state = App.State;
 
-            window.mpvAPI.onThumbnailReady((data) => {
-                if (!data || !data.data) return;
+            window.mpvAPI.onThumbnailRaw((frame) => {
+                if (!frame || !frame.url || !frame.width || !frame.height) return;
+                if (currentMediaGen > 0 && frame.mediaGen && frame.mediaGen !== currentMediaGen) return;
+                if (!frame.mediaGen && currentMediaGen > 0) return;
 
-                const actualTime = typeof data.time === 'number' ? data.time : parseFloat(data.time);
-                const reqTime = typeof data.requestedTime === 'number' ? data.requestedTime : parseFloat(data.requestedTime);
-                const duration = state.mediaDuration || 0;
-                const respReqId = data.reqId || 0;
+                if (frame.mediaGen && currentMediaGen === 0) {
+                    currentMediaGen = frame.mediaGen;
+                }
 
-                if (duration <= 0) return;
+                const capturedGen = currentMediaGen;
+                const actualTime = Number(frame.time);
+                const reqTime = Number(frame.requestedTime);
+                const duration = (state.mediaDuration && state.mediaDuration > 0) ? state.mediaDuration : (Number(frame.duration) || 0);
+                if (!Number.isFinite(actualTime) || actualTime < 0) return;
 
-                const respSlot = getSlotForTime(reqTime, duration);
+                const expectedBytes = frame.width * frame.height * 4;
                 const img = new Image();
-                img.onload = () => {
-                    storyboardCache.set(respSlot, { img, time: actualTime });
-                    exactCache.set(Math.round(actualTime * 10), { img, time: actualTime });
-                    trimCache(storyboardCache);
-                    trimCache(exactCache);
 
-                    const isVisible = el.timelineTooltip && el.timelineTooltip.style.display !== 'none' && state.currentHoverSec >= 0;
-                    if (isVisible) {
-                        const curHoverSlot = getSlotForTime(state.currentHoverSec, duration);
-                        const isLatest = (respReqId >= latestReqId);
-                        const isClose = Math.abs(state.currentHoverSec - actualTime) <= getSlotStep(duration) * 1.5;
+                const finalizeLoaded = () => {
+                    if (capturedGen > 0 && currentMediaGen !== capturedGen) return;
+                    if (!img.naturalWidth || !img.naturalHeight) return;
 
-                        if (isLatest || respSlot === curHoverSlot || isClose) {
-                            const isExact = (respReqId === latestReqId && Math.abs(state.currentHoverSec - actualTime) < 0.2);
-                            renderFrameToCanvas(img, actualTime, isExact, respSlot);
+                    const activeDuration = (state.mediaDuration && state.mediaDuration > 0) ? state.mediaDuration : duration;
+                    const entry = {
+                        img,
+                        time: actualTime,
+                        width: img.naturalWidth || frame.width,
+                        height: img.naturalHeight || frame.height,
+                        dar: frame.displayAspect || (frame.width / frame.height),
+                        bytes: expectedBytes
+                    };
+
+                    let resolvedReqSlot = -1;
+                    if (activeDuration > 0) {
+                        const actualSlot = getSlotForTime(actualTime, activeDuration);
+                        const slotCenter = getTimeForSlot(actualSlot, activeDuration);
+                        const existing = storyboardCache.get(actualSlot);
+                        if (!existing || Math.abs(actualTime - slotCenter) <= Math.abs(existing.time - slotCenter)) {
+                            storeInMap(storyboardCache, actualSlot, entry, MAX_STORYBOARD_SLOTS);
+                        }
+                        if (Number.isFinite(reqTime)) {
+                            resolvedReqSlot = getSlotForTime(reqTime, activeDuration);
+                            if (resolvedReqSlot !== actualSlot) {
+                                attemptedSlots.add(resolvedReqSlot);
+                            }
+                        }
+                        if (inFlightSlot === actualSlot || inFlightSlot === resolvedReqSlot) {
+                            inFlightSlot = -1;
+                        }
+                        if (inFlightPrefetchSlot === actualSlot || inFlightPrefetchSlot === resolvedReqSlot) {
+                            inFlightPrefetchSlot = -1;
                         }
                     }
+
+                    if (frame.isExact || !frame.isBackground) {
+                        const exactKey = Math.round(actualTime * 10);
+                        storeInMap(exactCache, exactKey, entry, MAX_EXACT_ENTRIES);
+                    }
+
+                    const isVisible = isHoverActive && el.timelineTooltip && el.timelineTooltip.classList.contains('visible') && state.currentHoverSec >= 0;
+                    if (!isVisible || state.isAudioMode) return;
+
+                    const hoverSec = state.currentHoverSec;
+                    const incomingDelta = Math.abs(hoverSec - actualTime);
+                    const currentDelta = currentDisplayedTime >= 0 ? Math.abs(hoverSec - currentDisplayedTime) : Infinity;
+
+                    if ((frame.isExact && frame.reqId === latestReqId) ||
+                        lastDrawnImg === null ||
+                        incomingDelta + 0.02 < currentDelta ||
+                        (frame.reqId > 0 && frame.reqId === latestReqId && incomingDelta <= Math.max(getSlotStep(activeDuration) * 1.5, 1.0))) {
+                        drawFrame(entry, false);
+                    }
+
+                    if (activeDuration > 0) {
+                        const curSlot = getSlotForTime(hoverSec, activeDuration);
+                        triggerNextPrefetch(curSlot, activeDuration);
+                    }
                 };
-                img.src = data.data;
+
+                img.onload = () => {
+                    if (typeof img.decode === 'function') {
+                        img.decode().then(finalizeLoaded, finalizeLoaded);
+                    } else {
+                        finalizeLoaded();
+                    }
+                };
+                img.src = frame.url;
             });
         },
 
-        reset() {
+        setMediaGen(gen) {
+            const numericGen = Number(gen) || 0;
+            if (numericGen > 0 && numericGen !== currentMediaGen) {
+                App.Thumbnails.reset(numericGen);
+            }
+        },
+
+        reset(nextMediaGen) {
             const el = App.Elements;
             const state = App.State;
 
+            if (typeof nextMediaGen === 'number' && nextMediaGen > 0) {
+                currentMediaGen = nextMediaGen;
+            }
+
             storyboardCache.clear();
             exactCache.clear();
+            attemptedSlots.clear();
+            totalCacheBytes = 0;
+
             latestReqId = 0;
             lastDispatchTimestamp = 0;
-            lastRenderTimestamp = 0;
-            activeSlotIndex = -1;
-            lastSlotIndex = -1;
-            currentDisplayedSlot = -1;
             currentDisplayedTime = -1;
+            lastDrawnImg = null;
+            pendingPaintEntry = null;
+            if (paintRafId) {
+                cancelAnimationFrame(paintRafId);
+                paintRafId = null;
+            }
+            inFlightSlot = -1;
+            inFlightTimestamp = 0;
+            inFlightPrefetchSlot = -1;
+            inFlightPrefetchTs = 0;
             lastClientX = -1;
             lastVelocityTime = 0;
             currentVelocity = 0;
@@ -288,19 +507,21 @@
             prefetchTimeout = null;
             clearTimeout(throttleTimer);
             throttleTimer = null;
-            clearTimeout(renderPacingTimeout);
-            renderPacingTimeout = null;
-            pendingRenderFrame = null;
             pendingTargetTime = -1;
             pendingTargetSlot = -1;
 
-            if (el.thumbContainer) el.thumbContainer.classList.remove('has-frame');
+            setHoverActive(false);
+
+            if (el.thumbContainer) {
+                el.thumbContainer.classList.remove('has-frame');
+                el.thumbContainer.classList.remove('loading-frame');
+                el.thumbContainer.style.width = '';
+                el.thumbContainer.style.height = '';
+            }
             if (el.thumbCanvas) {
-                const ctx = el.thumbCanvas.getContext('2d');
+                const ctx = getCanvasContext();
                 if (ctx) ctx.clearRect(0, 0, el.thumbCanvas.width, el.thumbCanvas.height);
             }
-            state.isNativeVideoThumbSupported = false;
-            state.lastThumbVideoSrc = '';
             state.lastDisplayedThumbTime = -1;
         },
 
@@ -311,31 +532,32 @@
             prefetchTimeout = null;
             clearTimeout(throttleTimer);
             throttleTimer = null;
-            clearTimeout(renderPacingTimeout);
-            renderPacingTimeout = null;
-            pendingRenderFrame = null;
+            if (paintRafId) {
+                cancelAnimationFrame(paintRafId);
+                paintRafId = null;
+            }
+            pendingPaintEntry = null;
             pendingTargetTime = -1;
             pendingTargetSlot = -1;
-            activeSlotIndex = -1;
-            currentDisplayedSlot = -1;
-            currentDisplayedTime = -1;
+            inFlightSlot = -1;
+            inFlightPrefetchSlot = -1;
             lastClientX = -1;
             lastVelocityTime = 0;
             currentVelocity = 0;
             scrubDirection = 1;
-            currentAspect = 0;
+            setHoverActive(false);
         },
 
         updateVelocity(clientX) {
             const now = performance.now();
             if (lastClientX >= 0 && lastVelocityTime > 0) {
                 const dt = (now - lastVelocityTime) / 1000;
-                if (dt > 0.005) {
+                if (dt > 0.004) {
                     const dx = clientX - lastClientX;
-                    if (dx > 2) scrubDirection = 1;
-                    else if (dx < -2) scrubDirection = -1;
+                    if (dx > 1.5) scrubDirection = 1;
+                    else if (dx < -1.5) scrubDirection = -1;
                     const instVelocity = Math.abs(dx) / dt;
-                    currentVelocity = currentVelocity * 0.7 + instVelocity * 0.3;
+                    currentVelocity = currentVelocity * 0.6 + instVelocity * 0.4;
                 }
             }
             lastClientX = clientX;
@@ -343,7 +565,11 @@
         },
 
         updateTrackSupport(videoTracks) {
-            App.State.isNativeVideoThumbSupported = false;
+            const realVideo = Array.isArray(videoTracks) && videoTracks.some(t => !t.albumart && !t.image);
+            if (!realVideo && App.Elements && App.Elements.thumbContainer) {
+                App.Elements.thumbContainer.classList.remove('has-frame');
+                App.Elements.thumbContainer.classList.remove('loading-frame');
+            }
         },
 
         request(hoverTime) {
@@ -351,56 +577,43 @@
             const state = App.State;
 
             if (state.isAudioMode || !state.mediaDuration || state.mediaDuration <= 0) {
-                if (el.thumbContainer) el.thumbContainer.classList.remove('has-frame');
+                if (el.thumbContainer) {
+                    el.thumbContainer.classList.remove('has-frame');
+                    el.thumbContainer.classList.remove('loading-frame');
+                }
                 return;
             }
+
+            setHoverActive(true);
 
             const duration = state.mediaDuration;
-            const slotIndex = getSlotForTime(hoverTime, duration);
+            const clampedTime = Math.max(0, Math.min(Math.max(0, duration - 0.15), hoverTime));
+            const slotIndex = getSlotForTime(clampedTime, duration);
             const slotTime = getTimeForSlot(slotIndex, duration);
 
-            const exactKey = Math.round(hoverTime * 10);
-            if (exactCache.has(exactKey)) {
-                activeSlotIndex = slotIndex;
-                const cachedExact = exactCache.get(exactKey);
-                renderFrameToCanvas(cachedExact.img, cachedExact.time, true, slotIndex);
-                return;
-            }
+            const cached = findBestCachedFrame(clampedTime, duration);
 
-            if (storyboardCache.has(slotIndex)) {
-                activeSlotIndex = slotIndex;
-                const cached = storyboardCache.get(slotIndex);
-                renderFrameToCanvas(cached.img, cached.time, false, slotIndex);
-
-                clearTimeout(settleTimeout);
-                settleTimeout = setTimeout(() => {
-                    if (state.currentHoverSec >= 0) {
-                        dispatchThumbnailRequest(state.currentHoverSec, true, slotIndex);
-                    }
-                }, SETTLE_DEBOUNCE_MS);
-
-                schedulePrefetch(slotIndex, duration);
-                return;
-            }
-
-            const nearestSlot = findNearestCachedSlot(slotIndex, 4);
-            if (nearestSlot >= 0 && nearestSlot !== currentDisplayedSlot) {
-                const cached = storyboardCache.get(nearestSlot);
-                if (cached && cached.img) {
-                    renderFrameToCanvas(cached.img, cached.time, false, nearestSlot);
+            if (cached) {
+                drawFrame(cached.entry, true);
+                if (cached.match === 'exact') {
+                    clearTimeout(settleTimeout);
+                    settleTimeout = null;
+                    schedulePrefetch(slotIndex, duration);
+                    return;
                 }
+                if (cached.match === 'slot') {
+                    scheduleSettleExact(duration);
+                    schedulePrefetch(slotIndex, duration);
+                    return;
+                }
+            } else if (el.thumbContainer && !el.thumbContainer.classList.contains('has-frame')) {
+                el.thumbContainer.classList.add('loading-frame');
             }
 
-            lastSlotIndex = activeSlotIndex;
-            activeSlotIndex = slotIndex;
-            scheduleDispatch(slotTime, slotIndex);
-
-            clearTimeout(settleTimeout);
-            settleTimeout = setTimeout(() => {
-                if (state.currentHoverSec >= 0) {
-                    dispatchThumbnailRequest(state.currentHoverSec, true, slotIndex);
-                }
-            }, SETTLE_DEBOUNCE_MS);
+            if (!attemptedSlots.has(slotIndex) || !cached) {
+                scheduleDispatch(slotTime, slotIndex);
+            }
+            scheduleSettleExact(duration);
         }
     };
 })();
